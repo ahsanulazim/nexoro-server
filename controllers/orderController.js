@@ -4,7 +4,11 @@ import client from "../config/db.js";
 import { createAndSendNotification } from "../utils/notificationHelper.js";
 import { broadcastDashboardStats } from "../utils/dashboardHelper.js";
 import { convertToBDT } from "../utils/currencyHelper.js";
-import { syncOrderCompletionPoints } from "./pointsController.js";
+import {
+  calculateOrderTotalPoints,
+  parseTaskPoints,
+  syncOrderTaskPoints,
+} from "./pointsController.js";
 
 const orderCollection = client.db("nexoro").collection("Orders");
 const orderCounterCollection = client.db("nexoro").collection("Counters");
@@ -15,6 +19,133 @@ const teamCollection = client.db("nexoro").collection("Team");
 const userCollection = client.db("nexoro").collection("Users");
 const dealCollection = client.db("nexoro").collection("Deals");
 const conversationCollection = client.db("nexoro").collection("Conversations");
+
+// Helper: Generate stable unique task id
+const generateTaskId = (index = 0) =>
+  `task_${Date.now()}_${index}_${Math.random().toString(36).substring(2, 7)}`;
+
+// Helper: Format tasks with per-member assignee metadata & per-task points (backwards-compatible)
+const formatOrderTasks = (
+  rawTasks,
+  assignedMembersList = [],
+  options = {},
+) => {
+  if (!Array.isArray(rawTasks)) return [];
+
+  const { allowCustomPoints = true, existingTasksById = null } = options;
+
+  const membersById = new Map();
+  const membersByEmail = new Map();
+  const membersByName = new Map();
+
+  for (const m of assignedMembersList) {
+    if (!m) continue;
+    if (m.memberId) membersById.set(String(m.memberId).trim(), m);
+    if (m.memberEmail)
+      membersByEmail.set(String(m.memberEmail).toLowerCase().trim(), m);
+    if (m.memberName)
+      membersByName.set(String(m.memberName).toLowerCase().trim(), m);
+  }
+
+  const singleMember =
+    assignedMembersList.length === 1 ? assignedMembersList[0] : null;
+
+  return rawTasks
+    .filter((t) => t?.task && String(t.task).trim() !== "")
+    .map((t, idx) => {
+      const rawAssigneeId = t.assignedTo ? String(t.assignedTo).trim() : "";
+      const rawAssigneeEmail = t.assignedToEmail
+        ? String(t.assignedToEmail).toLowerCase().trim()
+        : "";
+      const rawAssigneeName = t.assignedToName
+        ? String(t.assignedToName).trim()
+        : "";
+
+      let matchedMember =
+        (rawAssigneeId && membersById.get(rawAssigneeId)) ||
+        (rawAssigneeEmail && membersByEmail.get(rawAssigneeEmail)) ||
+        (rawAssigneeName &&
+          membersByName.get(rawAssigneeName.toLowerCase())) ||
+        null;
+
+      if (
+        !matchedMember &&
+        !rawAssigneeId &&
+        !rawAssigneeEmail &&
+        !rawAssigneeName &&
+        singleMember
+      ) {
+        matchedMember = singleMember;
+      }
+
+      const taskId = t.id ? String(t.id) : generateTaskId(idx);
+      const existingTask = existingTasksById?.get(taskId) || null;
+      const existingPoints = existingTask
+        ? parseTaskPoints(existingTask.points, 5)
+        : 5;
+      const taskPoints = allowCustomPoints
+        ? parseTaskPoints(t.points, existingPoints)
+        : existingPoints;
+
+      return {
+        id: taskId,
+        task: String(t.task).trim(),
+        points: taskPoints,
+        isCompleted: Boolean(t.isCompleted),
+        assignedTo: matchedMember?.memberId || rawAssigneeId || null,
+        assignedToName: matchedMember?.memberName || rawAssigneeName || null,
+        assignedToEmail: matchedMember?.memberEmail || rawAssigneeEmail || null,
+      };
+    });
+};
+
+// Helper: Check if a task belongs to a specific caller (legacy unassigned tasks return true)
+const isTaskOwnedByCaller = (task, caller, callerTeamId = "") => {
+  if (!task) return false;
+  const tId = task.assignedTo ? String(task.assignedTo).trim() : "";
+  const tEmail = task.assignedToEmail
+    ? String(task.assignedToEmail).toLowerCase().trim()
+    : "";
+  const tName = task.assignedToName
+    ? String(task.assignedToName).toLowerCase().trim()
+    : "";
+
+  // Legacy task with no specific assignee -> any assigned member can toggle
+  if (!tId && !tEmail && !tName) return true;
+
+  const callerId = caller?._id ? caller._id.toString() : "";
+  const callerEmail = (caller?.email || "").toLowerCase().trim();
+  const callerName = (caller?.name || caller?.displayName || "")
+    .toLowerCase()
+    .trim();
+
+  if (tId && callerId && tId === callerId) return true;
+  if (tId && callerTeamId && tId === callerTeamId) return true;
+  if (tEmail && callerEmail && tEmail === callerEmail) return true;
+  if (tName && callerName && tName === callerName) return true;
+
+  return false;
+};
+
+// Helper: Collect unique recipient IDs for all assigned members on an order
+const getAssignedRecipientIds = (orderOrUpdate, fallbackOrder = {}) => {
+  const members =
+    Array.isArray(orderOrUpdate?.assignedMembers) &&
+    orderOrUpdate.assignedMembers.length > 0
+      ? orderOrUpdate.assignedMembers
+      : Array.isArray(fallbackOrder?.assignedMembers)
+        ? fallbackOrder.assignedMembers
+        : [];
+  const ids = new Set();
+  for (const m of members) {
+    if (m?.memberId) ids.add(String(m.memberId).trim());
+  }
+  const single = orderOrUpdate?.assignedTo || fallbackOrder?.assignedTo;
+  if (ids.size === 0 && single) {
+    ids.add(String(single).trim());
+  }
+  return Array.from(ids);
+};
 
 // Helper: Generate unique orderId using counters collection
 export const getNextOrderId = async () => {
@@ -260,7 +391,54 @@ export const getAllOrders = async (req, res) => {
 
     // Status filter
     if (status && status.toLowerCase() !== "all") {
-      query.status = { $regex: new RegExp(`^${status.trim()}$`, "i") };
+      if (status.toLowerCase() === "due") {
+        query.payment = { $ne: "Success" };
+        query.status = { $ne: "Cancelled" };
+        query.$expr = {
+          $gt: [
+            {
+              $subtract: [
+                {
+                  $subtract: [
+                    {
+                      $convert: {
+                        input: {
+                          $ifNull: [
+                            "$price",
+                            { $ifNull: ["$servicePrice", 0] },
+                          ],
+                        },
+                        to: "double",
+                        onError: 0,
+                        onNull: 0,
+                      },
+                    },
+                    {
+                      $convert: {
+                        input: { $ifNull: ["$discount", 0] },
+                        to: "double",
+                        onError: 0,
+                        onNull: 0,
+                      },
+                    },
+                  ],
+                },
+                {
+                  $convert: {
+                    input: { $ifNull: ["$amount", 0] },
+                    to: "double",
+                    onError: 0,
+                    onNull: 0,
+                  },
+                },
+              ],
+            },
+            0,
+          ],
+        };
+      } else {
+        query.status = { $regex: new RegExp(`^${status.trim()}$`, "i") };
+      }
     }
 
     // Search filter
@@ -338,11 +516,61 @@ export const getAllOrders = async (req, res) => {
       ])
       .toArray();
 
+    // Count orders with due
+    const dueCount = await orderCollection.countDocuments({
+      isStandaloneProject: { $ne: true },
+      payment: { $ne: "Success" },
+      status: { $ne: "Cancelled" },
+      $expr: {
+        $gt: [
+          {
+            $subtract: [
+              {
+                $subtract: [
+                  {
+                    $convert: {
+                      input: {
+                        $ifNull: [
+                          "$price",
+                          { $ifNull: ["$servicePrice", 0] },
+                        ],
+                      },
+                      to: "double",
+                      onError: 0,
+                      onNull: 0,
+                    },
+                  },
+                  {
+                    $convert: {
+                      input: { $ifNull: ["$discount", 0] },
+                      to: "double",
+                      onError: 0,
+                      onNull: 0,
+                    },
+                  },
+                ],
+              },
+              {
+                $convert: {
+                  input: { $ifNull: ["$amount", 0] },
+                  to: "double",
+                  onError: 0,
+                  onNull: 0,
+                },
+              },
+            ],
+          },
+          0,
+        ],
+      },
+    });
+
     const statusCounts = {
       all: totalAllOrders,
       completed: 0,
       processing: 0,
       pending: 0,
+      due: dueCount,
       cancelled: 0,
     };
 
@@ -442,8 +670,14 @@ export const getAllOrders = async (req, res) => {
               ? order.assignedMembers.map((m) => m.memberName).join(", ")
               : member?.memberName || null,
           assignedMembers: order.assignedMembers || [],
-          rewardPoints: order.rewardPoints ?? 5,
-          tasks: order.tasks || [],
+          rewardPoints:
+            Array.isArray(order.tasks) && order.tasks.length > 0
+              ? calculateOrderTotalPoints(order.tasks)
+              : (order.rewardPoints ?? 5),
+          tasks: (order.tasks || []).map((t) => ({
+            ...t,
+            points: parseTaskPoints(t?.points, 5),
+          })),
           costs: order.costs || [],
           totalCost:
             order.totalCost ??
@@ -612,7 +846,14 @@ export const getOrder = async (req, res) => {
         ...order,
         orderNote: orderNote || null,
         internalNotes: finalNotes,
-        rewardPoints: order.rewardPoints ?? 5,
+        tasks: (order.tasks || []).map((t) => ({
+          ...t,
+          points: parseTaskPoints(t?.points, 5),
+        })),
+        rewardPoints:
+          Array.isArray(order.tasks) && order.tasks.length > 0
+            ? calculateOrderTotalPoints(order.tasks)
+            : (order.rewardPoints ?? 5),
         costs: order.costs || [],
         totalCost:
           order.totalCost ??
@@ -620,7 +861,11 @@ export const getOrder = async (req, res) => {
         user,
         service,
         plan,
-        assignedMember: member?.memberName || "Not Assigned",
+        assignedMembers: order.assignedMembers || [],
+        assignedMember:
+          Array.isArray(order.assignedMembers) && order.assignedMembers.length > 0
+            ? order.assignedMembers.map((m) => m.memberName).join(", ")
+            : member?.memberName || "Not Assigned",
       },
     });
   } catch (error) {
@@ -800,11 +1045,11 @@ export const updateOrderStatus = async (req, res) => {
       { $set: { status: "Cancelled" } },
     );
 
-    // If order was Completed before cancellation, revert its completion points
-    await syncOrderCompletionPoints({
-      order,
-      newStatus: "Cancelled",
-      previousStatus: order.status,
+    // Revert all active task/project completion points when order is cancelled
+    await syncOrderTaskPoints({
+      order: { ...order, status: "Cancelled" },
+      tasks: order.tasks || [],
+      isCancelled: true,
     });
 
     const cancellerName =
@@ -874,6 +1119,7 @@ export const assignOrderToMember = async (req, res) => {
     }
 
     // Role check: Only admin can assign any member; Member can only assign themselves to orders they created
+    let isAdminCaller = true;
     if (req.user?.email) {
       const caller = await userCollection.findOne({
         email: { $regex: new RegExp(`^${req.user.email}$`, "i") },
@@ -887,6 +1133,7 @@ export const assignOrderToMember = async (req, res) => {
       }
 
       const isAdmin = caller.role === "admin";
+      isAdminCaller = isAdmin;
       const isMember = caller.role === "member";
 
       if (!isAdmin) {
@@ -931,19 +1178,11 @@ export const assignOrderToMember = async (req, res) => {
       }
     }
 
-    const formattedTasks = Array.isArray(tasks)
-      ? tasks
-          .filter((t) => t?.task && t.task.trim() !== "")
-          .map((t) => ({
-            task: t.task.trim(),
-            isCompleted: Boolean(t.isCompleted),
-          }))
-      : [];
-
     const orderPrice = Number(order.price) || Number(order.servicePrice) || 0;
 
     // Format assigned members with payout rate (percentage or flat)
     let formattedAssignedMembers = [];
+    const nestedMemberTasks = [];
     if (Array.isArray(assignedMembers) && assignedMembers.length > 0) {
       for (const m of assignedMembers) {
         const memberIdStr = String(m.memberId || m._id || "").trim();
@@ -976,7 +1215,7 @@ export const assignOrderToMember = async (req, res) => {
             ? Math.round(orderPrice * (mRateValue / 100))
             : mRateValue;
 
-        formattedAssignedMembers.push({
+        const memberEntry = {
           memberId: memberIdStr,
           memberName: memberName || "Member",
           memberEmail: memberEmail || "",
@@ -985,7 +1224,22 @@ export const assignOrderToMember = async (req, res) => {
           rateValue: mRateValue,
           amount: mAmount,
           assignedAt: m.assignedAt ? new Date(m.assignedAt) : new Date(),
-        });
+        };
+        formattedAssignedMembers.push(memberEntry);
+
+        // Also support tasks nested under each member if provided
+        if (Array.isArray(m.tasks)) {
+          for (const mt of m.tasks) {
+            if (mt?.task && String(mt.task).trim() !== "") {
+              nestedMemberTasks.push({
+                ...mt,
+                assignedTo: memberEntry.memberId,
+                assignedToName: memberEntry.memberName,
+                assignedToEmail: memberEntry.memberEmail,
+              });
+            }
+          }
+        }
       }
     } else if (assignedTo) {
       const memberIdStr = String(assignedTo).trim();
@@ -1028,6 +1282,27 @@ export const assignOrderToMember = async (req, res) => {
       });
     }
 
+    const rawTasksInput =
+      Array.isArray(tasks) && tasks.length > 0
+        ? tasks
+        : nestedMemberTasks.length > 0
+          ? nestedMemberTasks
+          : Array.isArray(tasks)
+            ? tasks
+            : undefined;
+    const existingTasksById = new Map(
+      (Array.isArray(order.tasks) ? order.tasks : [])
+        .filter((t) => t?.id)
+        .map((t) => [String(t.id), t]),
+    );
+    const formattedTasks =
+      rawTasksInput !== undefined
+        ? formatOrderTasks(rawTasksInput, formattedAssignedMembers, {
+            allowCustomPoints: isAdminCaller,
+            existingTasksById,
+          })
+        : [];
+
     const updateDoc = {};
     if (formattedAssignedMembers.length > 0) {
       updateDoc.assignedMembers = formattedAssignedMembers;
@@ -1045,21 +1320,25 @@ export const assignOrderToMember = async (req, res) => {
       }
     }
 
-    if (tasks !== undefined) {
+    if (rawTasksInput !== undefined) {
       updateDoc.tasks = formattedTasks;
-    }
-    if (rewardPoints !== undefined && rewardPoints !== null) {
-      updateDoc.rewardPoints = Math.max(0, Number(rewardPoints));
-    } else if (order.rewardPoints === undefined) {
-      updateDoc.rewardPoints = 5;
     }
 
     const currentTasks =
-      tasks !== undefined
+      rawTasksInput !== undefined
         ? formattedTasks
         : Array.isArray(order.tasks)
           ? order.tasks
           : [];
+
+    // Keep order.rewardPoints synced to auto-calculated sum of per-task points
+    if (currentTasks.length > 0) {
+      updateDoc.rewardPoints = calculateOrderTotalPoints(currentTasks);
+    } else if (isAdminCaller && rewardPoints !== undefined && rewardPoints !== null) {
+      updateDoc.rewardPoints = Math.max(0, Number(rewardPoints));
+    } else if (order.rewardPoints === undefined) {
+      updateDoc.rewardPoints = 5;
+    }
     const currentAssignedTo =
       updateDoc.assignedTo !== undefined ? updateDoc.assignedTo : order.assignedTo;
     const currentAssignedMembers =
@@ -1106,10 +1385,21 @@ export const assignOrderToMember = async (req, res) => {
         const rateDesc = m.rateValue
           ? ` (${m.rateType === "percentage" ? `${m.rateValue}%` : `৳${m.rateValue}`} earning)`
           : "";
+        const memberTaskCount = currentTasks.filter(
+          (t) =>
+            (t.assignedTo && String(t.assignedTo) === String(m.memberId)) ||
+            (t.assignedToEmail &&
+              m.memberEmail &&
+              t.assignedToEmail.toLowerCase() === m.memberEmail.toLowerCase()),
+        ).length;
+        const taskDesc =
+          memberTaskCount > 0
+            ? ` with ${memberTaskCount} task${memberTaskCount > 1 ? "s" : ""}`
+            : "";
         await createAndSendNotification({
           type: "project_assigned",
           title: "New Project Assigned",
-          message: `You have been assigned to order #${order?.orderId || id} (${serviceTitle})${rateDesc}.`,
+          message: `You have been assigned to order #${order?.orderId || id} (${serviceTitle})${taskDesc}${rateDesc}.`,
           link: "/dashboard/projects",
           recipientId: m.memberId,
         });
@@ -1124,22 +1414,21 @@ export const assignOrderToMember = async (req, res) => {
       });
     }
 
-    if (dynamicStatus !== order.status) {
-      if (dynamicStatus === "Completed") {
-        await createAndSendNotification({
-          type: "order_completed",
-          title: "Order Completed",
-          message: `Order #${order.orderId || id} has been marked as Completed.`,
-          link: "/dashboard/orders",
-          recipientRole: "admin",
-        });
-      }
-      await syncOrderCompletionPoints({
-        order: { ...order, ...updateDoc },
-        newStatus: dynamicStatus,
-        previousStatus: order.status,
+    if (dynamicStatus !== order.status && dynamicStatus === "Completed") {
+      await createAndSendNotification({
+        type: "order_completed",
+        title: "Order Completed",
+        message: `Order #${order.orderId || id} has been marked as Completed.`,
+        link: "/dashboard/orders",
+        recipientRole: "admin",
       });
     }
+
+    await syncOrderTaskPoints({
+      order: { ...order, ...updateDoc },
+      tasks: currentTasks,
+      isCancelled: false,
+    });
 
     // Real-time broadcast for dashboard stats
     broadcastDashboardStats().catch((err) =>
@@ -1163,7 +1452,7 @@ export const assignOrderToMember = async (req, res) => {
 // Update tasks for an order (add, edit, toggle complete, delete tasks)
 export const updateOrderTasks = async (req, res) => {
   const id = req.query.id || req.body.orderId || req.params.orderId;
-  const { tasks, assignedTo, assignedMembers, rewardPoints } = req.body;
+  const { tasks, toggleTask, assignedTo, assignedMembers, rewardPoints } = req.body;
 
   if (!id) {
     return res.status(400).json({
@@ -1185,10 +1474,17 @@ export const updateOrderTasks = async (req, res) => {
     }
 
     let caller = null;
+    let callerTeamId = "";
     if (req.user?.email) {
       caller = await userCollection.findOne({
         email: { $regex: new RegExp(`^${req.user.email}$`, "i") },
       });
+      if (caller?.email) {
+        const teamDoc = await teamCollection.findOne({
+          email: { $regex: new RegExp(`^${caller.email}$`, "i") },
+        });
+        if (teamDoc?._id) callerTeamId = teamDoc._id.toString();
+      }
     }
 
     if (order.status === "Cancelled") {
@@ -1200,6 +1496,116 @@ export const updateOrderTasks = async (req, res) => {
 
     const isAdmin = caller?.role === "admin";
     const isMember = caller?.role === "member";
+
+    // Helper: Apply a targeted atomic single-task toggle
+    const handleAtomicToggle = async (canToggleAny) => {
+      const existingTasks = Array.isArray(order.tasks) ? order.tasks : [];
+      let targetIdx = -1;
+      if (toggleTask.taskId) {
+        targetIdx = existingTasks.findIndex(
+          (t) => t?.id && String(t.id) === String(toggleTask.taskId),
+        );
+      }
+      if (
+        targetIdx === -1 &&
+        typeof toggleTask.index === "number" &&
+        toggleTask.index >= 0 &&
+        toggleTask.index < existingTasks.length
+      ) {
+        targetIdx = toggleTask.index;
+      }
+
+      if (targetIdx === -1) {
+        return res.status(404).json({
+          success: false,
+          message: "Task not found",
+        });
+      }
+
+      const targetTask = existingTasks[targetIdx];
+      if (!canToggleAny && !isTaskOwnedByCaller(targetTask, caller, callerTeamId)) {
+        return res.status(403).json({
+          success: false,
+          message: "You can only update completion status of tasks assigned to you",
+        });
+      }
+
+      const nextCompleted =
+        toggleTask.isCompleted !== undefined
+          ? Boolean(toggleTask.isCompleted)
+          : !Boolean(targetTask.isCompleted);
+
+      const safeTasks = existingTasks.map((t, i) => ({
+        ...t,
+        id: t.id ? String(t.id) : generateTaskId(i),
+        points: parseTaskPoints(t.points, 5),
+        isCompleted: i === targetIdx ? nextCompleted : Boolean(t.isCompleted),
+      }));
+
+      const allCompleted =
+        safeTasks.length > 0 && safeTasks.every((t) => t.isCompleted === true);
+      const newStatus = allCompleted ? "Completed" : "Processing";
+      const totalTaskPoints = calculateOrderTotalPoints(safeTasks);
+
+      await orderCollection.updateOne(
+        { _id: order._id },
+        {
+          $set: {
+            tasks: safeTasks,
+            status: newStatus,
+            rewardPoints: totalTaskPoints,
+          },
+        },
+      );
+
+      if (newStatus !== order.status) {
+        if (newStatus === "Completed") {
+          await createAndSendNotification({
+            type: "order_completed",
+            title: "Order Completed",
+            message: `Order #${order.orderId || id} has been marked as Completed because all tasks are finished.`,
+            link: "/dashboard/orders",
+            recipientRole: "admin",
+          });
+          const recipientIds = getAssignedRecipientIds(order);
+          for (const recId of recipientIds) {
+            await createAndSendNotification({
+              type: "order_completed",
+              title: "Project Completed",
+              message: `Your assigned order #${order.orderId || id} has been marked as Completed.`,
+              link: "/dashboard/projects",
+              recipientId: recId,
+            });
+          }
+        } else if (newStatus === "Processing" && order.status === "Completed") {
+          await createAndSendNotification({
+            type: "order_status_updated",
+            title: "Order Reopened",
+            message: `Order #${order.orderId || id} status changed back to Processing as tasks are incomplete.`,
+            link: "/dashboard/orders",
+            recipientRole: "admin",
+          });
+        }
+      }
+
+      // Always sync per-task points immediately on every toggle
+      await syncOrderTaskPoints({
+        order: { ...order, tasks: safeTasks, status: newStatus, rewardPoints: totalTaskPoints },
+        tasks: safeTasks,
+        isCancelled: false,
+      });
+
+      broadcastDashboardStats().catch((err) =>
+        console.error("Dashboard stats broadcast error:", err),
+      );
+
+      return res.status(200).json({
+        success: true,
+        message: "Task completion updated successfully",
+        tasks: safeTasks,
+        status: newStatus,
+      });
+    };
 
     // If caller is authenticated as member (non-admin)
     if (caller && !isAdmin) {
@@ -1215,6 +1621,7 @@ export const updateOrderTasks = async (req, res) => {
       const isAssignedToCaller =
         (order.assignedTo &&
           (order.assignedTo.toString() === callerIdStr ||
+            (callerTeamId && order.assignedTo.toString() === callerTeamId) ||
             order.assignedTo.toString() === caller.email ||
             order.assignedTo.toString().toLowerCase() ===
               (caller.name || "").toLowerCase())) ||
@@ -1225,6 +1632,7 @@ export const updateOrderTasks = async (req, res) => {
           order.assignedMembers.some(
             (m) =>
               (m.memberId && String(m.memberId) === callerIdStr) ||
+              (callerTeamId && m.memberId && String(m.memberId) === callerTeamId) ||
               (m.memberEmail &&
                 m.memberEmail.toLowerCase() === (caller.email || "").toLowerCase()) ||
               (m.memberName &&
@@ -1250,11 +1658,9 @@ export const updateOrderTasks = async (req, res) => {
         });
       }
 
-      if (order.status === "Cancelled") {
-        return res.status(400).json({
-          success: false,
-          message: "Cannot update tasks on a cancelled order.",
-        });
+      // Handle targeted atomic single-task toggle for member
+      if (toggleTask && typeof toggleTask === "object") {
+        return handleAtomicToggle(false);
       }
 
       const callerEmail = (caller.email || "").toLowerCase();
@@ -1265,7 +1671,7 @@ export const updateOrderTasks = async (req, res) => {
           (order.createdBy.toLowerCase() === callerName ||
             order.createdBy.toLowerCase() === callerEmail));
 
-      // Non-creator members can ONLY update isCompleted of existing tasks
+      // Non-creator members can ONLY update isCompleted of tasks assigned to them
       if (tasks !== undefined) {
         const existingTasks = Array.isArray(order.tasks) ? order.tasks : [];
         if (!isCreator && tasks.length !== existingTasks.length) {
@@ -1276,25 +1682,93 @@ export const updateOrderTasks = async (req, res) => {
           });
         }
 
-        const safeTasks = isCreator
-          ? tasks
-              .filter((t) => t?.task && String(t.task).trim() !== "")
-              .map((t) => ({
-                task: String(t.task).trim(),
-                isCompleted: Boolean(t.isCompleted),
-              }))
-          : existingTasks.map((orig, i) => ({
-              task: orig.task,
-              isCompleted: Boolean(tasks[i]?.isCompleted),
+        const existingTasksById = new Map(
+          existingTasks.filter((t) => t?.id).map((t) => [String(t.id), t]),
+        );
+
+        let safeTasks;
+        if (isCreator) {
+          // Creator member can manage their own tasks; preserve other members' tasks & admin-set points intact
+          const otherMembersTasks = existingTasks
+            .filter((t) => !isTaskOwnedByCaller(t, caller, callerTeamId))
+            .map((t, idx) => ({
+              ...t,
+              id: t.id ? String(t.id) : generateTaskId(idx),
+              points: parseTaskPoints(t.points, 5),
             }));
+          const creatorSubmittedOwnTasks = (Array.isArray(tasks) ? tasks : [])
+            .filter((t) => {
+              if (!t?.task || String(t.task).trim() === "") return false;
+              // If the task belongs to another member, skip it (we keep the DB version)
+              if (
+                (t.assignedTo || t.assignedToEmail || t.assignedToName) &&
+                !isTaskOwnedByCaller(t, caller, callerTeamId)
+              ) {
+                return false;
+              }
+              return true;
+            })
+            .map((t, idx) => {
+              const taskId = t.id ? String(t.id) : generateTaskId(idx);
+              const existingMatch = existingTasksById.get(taskId);
+              // Members cannot customize points: preserve existing task's points, default 5 for new tasks
+              const lockedPoints = existingMatch
+                ? parseTaskPoints(existingMatch.points, 5)
+                : 5;
+              return {
+                id: taskId,
+                task: String(t.task).trim(),
+                points: lockedPoints,
+                isCompleted: Boolean(t.isCompleted),
+                assignedTo: callerIdStr,
+                assignedToName:
+                  caller.name || caller.displayName || caller.email || "Member",
+                assignedToEmail: callerEmail,
+              };
+            });
+          safeTasks = [...otherMembersTasks, ...creatorSubmittedOwnTasks];
+        } else {
+          // Non-creator member: only update isCompleted on their own tasks (never overwrite other members' tasks)
+          const submittedById = new Map();
+          (Array.isArray(tasks) ? tasks : []).forEach((t) => {
+            if (t?.id) submittedById.set(String(t.id), t);
+          });
+
+          safeTasks = existingTasks.map((orig, i) => {
+            const normalizedOrig = {
+              ...orig,
+              id: orig.id ? String(orig.id) : generateTaskId(i),
+              points: parseTaskPoints(orig.points, 5),
+            };
+            if (!isTaskOwnedByCaller(orig, caller, callerTeamId)) {
+              return normalizedOrig;
+            }
+            const incoming =
+              (orig.id && submittedById.get(String(orig.id))) || tasks[i];
+            return {
+              ...normalizedOrig,
+              isCompleted:
+                incoming !== undefined
+                  ? Boolean(incoming.isCompleted)
+                  : Boolean(orig.isCompleted),
+            };
+          });
+        }
 
         const allCompleted =
           safeTasks.length > 0 && safeTasks.every((t) => t.isCompleted === true);
         const newStatus = allCompleted ? "Completed" : "Processing";
+        const totalTaskPoints = calculateOrderTotalPoints(safeTasks);
 
         await orderCollection.updateOne(
           { _id: order._id },
-          { $set: { tasks: safeTasks, status: newStatus } },
+          {
+            $set: {
+              tasks: safeTasks,
+              status: newStatus,
+              rewardPoints: totalTaskPoints,
+            },
+          },
         );
 
         if (newStatus !== order.status) {
@@ -1306,13 +1780,14 @@ export const updateOrderTasks = async (req, res) => {
               link: "/dashboard/orders",
               recipientRole: "admin",
             });
-            if (order.assignedTo) {
+            const recipientIds = getAssignedRecipientIds(order);
+            for (const recId of recipientIds) {
               await createAndSendNotification({
                 type: "order_completed",
                 title: "Project Completed",
                 message: `Your assigned order #${order.orderId || id} has been marked as Completed.`,
                 link: "/dashboard/projects",
-                recipientId: order.assignedTo,
+                recipientId: recId,
               });
             }
           } else if (newStatus === "Processing" && order.status === "Completed") {
@@ -1324,13 +1799,13 @@ export const updateOrderTasks = async (req, res) => {
               recipientRole: "admin",
             });
           }
-
-          await syncOrderCompletionPoints({
-            order,
-            newStatus,
-            previousStatus: order.status,
-          });
         }
+
+        await syncOrderTaskPoints({
+          order: { ...order, tasks: safeTasks, status: newStatus, rewardPoints: totalTaskPoints },
+          tasks: safeTasks,
+          isCancelled: false,
+        });
 
         broadcastDashboardStats().catch((err) =>
           console.error("Dashboard stats broadcast error:", err)
@@ -1345,10 +1820,16 @@ export const updateOrderTasks = async (req, res) => {
       }
     }
 
+    // Admin atomic single-task toggle
+    if (toggleTask && typeof toggleTask === "object") {
+      return handleAtomicToggle(true);
+    }
+
     // Admin or unrestricted update
     const updateDoc = {};
 
     const orderPrice = Number(order.price) || Number(order.servicePrice) || 0;
+    const nestedMemberTasks = [];
 
     if (Array.isArray(assignedMembers)) {
       const formattedMembers = [];
@@ -1383,7 +1864,7 @@ export const updateOrderTasks = async (req, res) => {
             ? Math.round(orderPrice * (mRateValue / 100))
             : mRateValue;
 
-        formattedMembers.push({
+        const memberEntry = {
           memberId: memberIdStr,
           memberName: memberName || "Member",
           memberEmail: memberEmail || "",
@@ -1392,7 +1873,21 @@ export const updateOrderTasks = async (req, res) => {
           rateValue: mRateValue,
           amount: mAmount,
           assignedAt: m.assignedAt ? new Date(m.assignedAt) : new Date(),
-        });
+        };
+        formattedMembers.push(memberEntry);
+
+        if (Array.isArray(m.tasks)) {
+          for (const mt of m.tasks) {
+            if (mt?.task && String(mt.task).trim() !== "") {
+              nestedMemberTasks.push({
+                ...mt,
+                assignedTo: memberEntry.memberId,
+                assignedToName: memberEntry.memberName,
+                assignedToEmail: memberEntry.memberEmail,
+              });
+            }
+          }
+        }
       }
 
       updateDoc.assignedMembers = formattedMembers;
@@ -1416,20 +1911,31 @@ export const updateOrderTasks = async (req, res) => {
       }
     }
 
-    if (tasks !== undefined) {
-      const formattedTasks = Array.isArray(tasks)
-        ? tasks
-            .filter((t) => t?.task && String(t.task).trim() !== "")
-            .map((t) => ({
-              task: String(t.task).trim(),
-              isCompleted: Boolean(t.isCompleted),
-            }))
-        : [];
-      updateDoc.tasks = formattedTasks;
-    }
+    const effectiveAssignedMembers =
+      updateDoc.assignedMembers !== undefined
+        ? updateDoc.assignedMembers
+        : Array.isArray(order.assignedMembers)
+          ? order.assignedMembers
+          : [];
 
-    if (isAdmin && rewardPoints !== undefined && rewardPoints !== null) {
-      updateDoc.rewardPoints = Math.max(0, Number(rewardPoints));
+    const rawAdminTasks =
+      Array.isArray(tasks)
+        ? tasks
+        : nestedMemberTasks.length > 0
+          ? nestedMemberTasks
+          : undefined;
+
+    const existingTasksById = new Map(
+      (Array.isArray(order.tasks) ? order.tasks : [])
+        .filter((t) => t?.id)
+        .map((t) => [String(t.id), t]),
+    );
+
+    if (rawAdminTasks !== undefined) {
+      updateDoc.tasks = formatOrderTasks(rawAdminTasks, effectiveAssignedMembers, {
+        allowCustomPoints: true,
+        existingTasksById,
+      });
     }
 
     const currentTasks =
@@ -1438,14 +1944,15 @@ export const updateOrderTasks = async (req, res) => {
         : Array.isArray(order.tasks)
           ? order.tasks
           : [];
+
+    if (currentTasks.length > 0) {
+      updateDoc.rewardPoints = calculateOrderTotalPoints(currentTasks);
+    } else if (isAdmin && rewardPoints !== undefined && rewardPoints !== null) {
+      updateDoc.rewardPoints = Math.max(0, Number(rewardPoints));
+    }
     const currentAssignedTo =
       updateDoc.assignedTo !== undefined ? updateDoc.assignedTo : order.assignedTo;
-    const currentAssignedMembers =
-      updateDoc.assignedMembers !== undefined
-        ? updateDoc.assignedMembers
-        : Array.isArray(order.assignedMembers)
-          ? order.assignedMembers
-          : [];
+    const currentAssignedMembers = effectiveAssignedMembers;
 
     // Dynamic status determination:
     let dynamicStatus = "Pending";
@@ -1477,62 +1984,65 @@ export const updateOrderTasks = async (req, res) => {
       });
     }
 
-    // Trigger notification if status changed to Completed or Reopened
-    if (dynamicStatus !== order.status) {
-      if (dynamicStatus === "Completed") {
+    // Trigger notification if status changed to Completed
+    if (dynamicStatus !== order.status && dynamicStatus === "Completed") {
+      await createAndSendNotification({
+        type: "order_completed",
+        title: "Order Completed",
+        message: `Order #${order.orderId || id} has been marked as Completed.`,
+        link: "/dashboard/orders",
+        recipientRole: "admin",
+      });
+      const recipientIds = getAssignedRecipientIds(updateDoc, order);
+      for (const recId of recipientIds) {
         await createAndSendNotification({
           type: "order_completed",
-          title: "Order Completed",
-          message: `Order #${order.orderId || id} has been marked as Completed.`,
-          link: "/dashboard/orders",
-          recipientRole: "admin",
+          title: "Project Completed",
+          message: `Your assigned order #${order.orderId || id} has been marked as Completed.`,
+          link: "/dashboard/projects",
+          recipientId: recId,
         });
-        const target = updateDoc.assignedTo || order.assignedTo;
-        if (target) {
-          await createAndSendNotification({
-            type: "order_completed",
-            title: "Project Completed",
-            message: `Your assigned order #${order.orderId || id} has been marked as Completed.`,
-            link: "/dashboard/projects",
-            recipientId: target,
-          });
-        }
       }
-      await syncOrderCompletionPoints({
-        order: { ...order, ...updateDoc },
-        newStatus: dynamicStatus,
-        previousStatus: order.status,
-      });
     }
 
-    // Notify assigned member if newly assigned or tasks were updated
-    const targetMember = assignedTo || order.assignedTo;
-    if (isAdmin && targetMember) {
-      const isNewAssignment = assignedTo && String(assignedTo) !== String(order.assignedTo);
-      if (isNewAssignment) {
-        let serviceTitle = order?.service || "Project";
-        if (order?.service && order.service !== "custom") {
-          const service = await serviceCollection.findOne({ slug: order.service });
-          if (service?.title) serviceTitle = service.title;
-        } else if (order?.serviceName) {
-          serviceTitle = order.serviceName;
-        }
+    // Always sync per-task points on admin updates (handles completion, edits, point changes, reassignment, deletion)
+    await syncOrderTaskPoints({
+      order: { ...order, ...updateDoc },
+      tasks: currentTasks,
+      isCancelled: false,
+    });
 
-        await createAndSendNotification({
-          type: "project_assigned",
-          title: "New Project Assigned",
-          message: `You have been assigned to order #${order.orderId || id} (${serviceTitle}).`,
-          link: "/dashboard/projects",
-          recipientId: assignedTo,
-        });
-      } else if (tasks !== undefined) {
-        await createAndSendNotification({
-          type: "order_tasks_updated",
-          title: "Tasks Updated",
-          message: `Tasks have been updated for your assigned order #${order.orderId || id}.`,
-          link: "/dashboard/projects",
-          recipientId: targetMember,
-        });
+    // Notify assigned members if newly assigned or tasks were updated
+    if (isAdmin) {
+      const prevMemberIds = new Set(getAssignedRecipientIds(order));
+      const newMemberIds = getAssignedRecipientIds(updateDoc, order);
+
+      let serviceTitle = order?.service || "Project";
+      if (order?.service && order.service !== "custom") {
+        const service = await serviceCollection.findOne({ slug: order.service });
+        if (service?.title) serviceTitle = service.title;
+      } else if (order?.serviceName) {
+        serviceTitle = order.serviceName;
+      }
+
+      for (const recId of newMemberIds) {
+        if (!prevMemberIds.has(recId)) {
+          await createAndSendNotification({
+            type: "project_assigned",
+            title: "New Project Assigned",
+            message: `You have been assigned to order #${order.orderId || id} (${serviceTitle}).`,
+            link: "/dashboard/projects",
+            recipientId: recId,
+          });
+        } else if (rawAdminTasks !== undefined) {
+          await createAndSendNotification({
+            type: "order_tasks_updated",
+            title: "Tasks Updated",
+            message: `Tasks have been updated for your assigned order #${order.orderId || id}.`,
+            link: "/dashboard/projects",
+            recipientId: recId,
+          });
+        }
       }
     }
 
@@ -1545,6 +2055,7 @@ export const updateOrderTasks = async (req, res) => {
       success: true,
       message: "Tasks updated successfully",
       tasks: updateDoc.tasks,
+      assignedMembers: updateDoc.assignedMembers,
       status: dynamicStatus,
     });
   } catch (error) {
@@ -1694,12 +2205,21 @@ export const deleteOrder = async (req, res) => {
     const orderQuery = ObjectId.isValid(orderId)
       ? { $or: [{ _id: new ObjectId(orderId) }, { orderId }] }
       : { orderId };
-    const result = await orderCollection.deleteOne(orderQuery);
-    if (result.deletedCount === 0) {
+    const existingOrder = await orderCollection.findOne(orderQuery);
+    if (!existingOrder) {
       return res
         .status(404)
         .json({ success: false, message: "Order not found" });
     }
+
+    // Revert any active points awarded for this order's tasks before deleting
+    await syncOrderTaskPoints({
+      order: existingOrder,
+      tasks: existingOrder.tasks || [],
+      isCancelled: true,
+    });
+
+    await orderCollection.deleteOne({ _id: existingOrder._id });
 
     // Real-time broadcast for dashboard stats
     broadcastDashboardStats().catch((err) =>
@@ -1833,7 +2353,9 @@ export const getMyOrders = async (req, res) => {
 
         const tasks = order.tasks || [];
         const totalTasks = tasks.length;
-        const completedTasks = tasks.filter((t) => t.completed).length;
+        const completedTasks = tasks.filter(
+          (t) => t.isCompleted || t.completed,
+        ).length;
         const progressPercent =
           totalTasks > 0
             ? Math.round((completedTasks / totalTasks) * 100)

@@ -17,6 +17,7 @@ const teamCollection = client.db("nexoro").collection("Team");
     await pointsLogCollection.createIndex({ monthKey: 1, userId: 1 });
     await pointsLogCollection.createIndex({ userId: 1, createdAt: -1 });
     await pointsLogCollection.createIndex({ orderId: 1, status: 1 });
+    await pointsLogCollection.createIndex({ orderId: 1, taskId: 1, status: 1 });
     await workSubmissionCollection.createIndex({ status: 1, createdAt: -1 });
     await workSubmissionCollection.createIndex({ userId: 1, createdAt: -1 });
   } catch (err) {
@@ -254,6 +255,399 @@ export const syncOrderCompletionPoints = async ({
     return null;
   } catch (error) {
     console.error("Error syncing order completion points:", error);
+    return null;
+  }
+};
+
+// Helper: Normalize task points (default 5, min 0)
+export const parseTaskPoints = (value, fallback = 5) => {
+  if (value === undefined || value === null || value === "") return fallback;
+  const num = Number(value);
+  if (Number.isNaN(num)) return fallback;
+  return Math.max(0, num);
+};
+
+// Helper: Calculate total points across a task list
+export const calculateOrderTotalPoints = (tasks = []) => {
+  if (!Array.isArray(tasks) || tasks.length === 0) return 0;
+  return tasks.reduce((sum, t) => sum + parseTaskPoints(t?.points, 5), 0);
+};
+
+/**
+ * Sync per-task points in real-time whenever tasks are toggled, added, edited, reassigned, deleted, or order cancelled/deleted.
+ * - Awards points (`task.points ?? 5`) immediately to the task's assigned non-admin member when marked completed.
+ * - Reverts points cleanly when unchecked, deleted, reassigned, points set to 0, or order cancelled/deleted.
+ * - Updates active PointsLogs entry if admin edits points or title of an already-completed task.
+ * - Preserves backward compatibility with legacy orders that already hold an active `project_completed` log.
+ */
+export const syncOrderTaskPoints = async ({
+  order,
+  tasks = null,
+  isCancelled = false,
+}) => {
+  try {
+    if (!order || !order._id) return null;
+
+    const orderMongoId = order._id.toString();
+    const orderCode = order.orderId || `ORD-${orderMongoId.slice(-5)}`;
+    const serviceTitle =
+      order.serviceName || order.serviceTitle || order.service || "Project";
+    const taskList = Array.isArray(tasks)
+      ? tasks
+      : Array.isArray(order.tasks)
+        ? order.tasks
+        : [];
+    const now = new Date();
+    const monthKey = getCurrentMonthKey(now);
+
+    const activeLogs = await pointsLogCollection
+      .find({
+        orderId: orderMongoId,
+        type: { $in: ["task_completed", "project_completed"] },
+        status: "active",
+      })
+      .toArray();
+
+    const activeLegacyProjectLogs = activeLogs.filter(
+      (l) => l.type === "project_completed",
+    );
+    const activeTaskLogs = activeLogs.filter((l) => l.type === "task_completed");
+
+    // Case A: Order is Cancelled or Deleted -> revert ALL active logs for this order
+    if (isCancelled || String(order.status || "").toLowerCase() === "cancelled") {
+      if (activeLogs.length === 0) return null;
+
+      const revertedByUser = new Map();
+      for (const log of activeLogs) {
+        await pointsLogCollection.updateOne(
+          { _id: log._id },
+          {
+            $set: {
+              status: "reverted",
+              revertedAt: now,
+              revertReason: "Order was cancelled or deleted",
+            },
+          },
+        );
+        const key = String(log.userId || log.userEmail || "");
+        if (key) {
+          revertedByUser.set(key, {
+            userId: log.userId,
+            points: (revertedByUser.get(key)?.points || 0) + (Number(log.points) || 0),
+          });
+        }
+      }
+
+      for (const entry of revertedByUser.values()) {
+        if (entry.userId && entry.points > 0) {
+          await createAndSendNotification({
+            type: "points_deducted",
+            title: `-${entry.points} Points Reverted`,
+            message: `${entry.points} points were reverted because order #${orderCode} was cancelled.`,
+            link: "/dashboard/points",
+            recipientId: entry.userId,
+          });
+          broadcastPointsUpdate({
+            userId: entry.userId,
+            action: "order_cancelled_reverted",
+            points: -entry.points,
+          });
+        }
+      }
+
+      return { revertedCount: activeLogs.length };
+    }
+
+    // Case B: Backward compatibility with pre-existing legacy `project_completed` logs
+    if (activeLegacyProjectLogs.length > 0 && activeTaskLogs.length === 0) {
+      const allCompleted =
+        taskList.length > 0 && taskList.every((t) => t?.isCompleted === true);
+      if (allCompleted) {
+        // Legacy completed order is still completed -> leave existing legacy award untouched (no duplicates)
+        return null;
+      }
+
+      // Legacy completed order was reopened (a task was unchecked/added) -> revert legacy award cleanly
+      for (const legacyLog of activeLegacyProjectLogs) {
+        await pointsLogCollection.updateOne(
+          { _id: legacyLog._id },
+          {
+            $set: {
+              status: "reverted",
+              revertedAt: now,
+              revertReason: "Task unchecked / Order reopened",
+            },
+          },
+        );
+        if (legacyLog.userId) {
+          await createAndSendNotification({
+            type: "points_deducted",
+            title: `-${legacyLog.points} Points Reverted`,
+            message: `${legacyLog.points} points were reverted because order #${orderCode} was reopened.`,
+            link: "/dashboard/points",
+            recipientId: legacyLog.userId,
+          });
+          broadcastPointsUpdate({
+            userId: legacyLog.userId,
+            action: "project_reverted",
+            points: -legacyLog.points,
+          });
+        }
+      }
+      return { legacyReverted: true };
+    }
+
+    // Case C: Standard per-task points sync
+    const activeLogsByTaskId = new Map();
+    for (const log of activeTaskLogs) {
+      if (log.taskId) {
+        activeLogsByTaskId.set(String(log.taskId), log);
+      }
+    }
+
+    const assignedMembers = Array.isArray(order.assignedMembers)
+      ? order.assignedMembers
+      : [];
+    const singleFallbackMember =
+      assignedMembers.length === 1
+        ? {
+            id: assignedMembers[0].memberId,
+            email: assignedMembers[0].memberEmail,
+          }
+        : order.assignedTo
+          ? {
+              id: order.assignedTo,
+              email: order.assignedMemberEmail || null,
+            }
+          : null;
+
+    const currentTaskIds = new Set();
+    let anyBroadcast = false;
+
+    for (let idx = 0; idx < taskList.length; idx++) {
+      const task = taskList[idx];
+      if (!task) continue;
+
+      const taskId = task.id ? String(task.id) : `legacy_idx_${idx}`;
+      currentTaskIds.add(taskId);
+
+      const taskTitle = String(task.task || "Task").trim();
+      const taskPoints = parseTaskPoints(task.points, 5);
+      const existingLog = activeLogsByTaskId.get(taskId);
+
+      // Resolve task assignee (fallback to single order assignee for legacy tasks without task.assignedTo)
+      const assigneeIdentifier =
+        task.assignedTo ||
+        task.assignedToEmail ||
+        task.assignedToName ||
+        (assignedMembers.length <= 1 ? singleFallbackMember?.id : null);
+      const assigneeFallbackEmail =
+        task.assignedToEmail ||
+        (assignedMembers.length <= 1 ? singleFallbackMember?.email : null);
+
+      const staff = assigneeIdentifier
+        ? await resolveStaffUser(assigneeIdentifier, assigneeFallbackEmail)
+        : null;
+      const isEligibleStaff = Boolean(staff && staff.userRole !== "admin");
+
+      if (task.isCompleted === true && taskPoints > 0 && isEligibleStaff) {
+        if (!existingLog) {
+          // Newly completed task -> award points
+          const logDoc = {
+            userId: staff.userId,
+            userEmail: staff.userEmail,
+            userName: staff.userName,
+            userRole: staff.userRole,
+            points: taskPoints,
+            type: "task_completed",
+            status: "active",
+            title: `Completed Task: ${taskTitle}`,
+            description: `Project: ${serviceTitle} (#${orderCode})`,
+            orderId: orderMongoId,
+            orderUid: orderCode,
+            taskId,
+            taskTitle,
+            monthKey,
+            createdAt: now,
+          };
+
+          await pointsLogCollection.insertOne(logDoc);
+
+          await createAndSendNotification({
+            type: "points_earned",
+            title: `+${taskPoints} Points Earned!`,
+            message: `You earned +${taskPoints} points for completing "${taskTitle}" on #${orderCode}.`,
+            link: "/dashboard/points",
+            recipientId: staff.userId,
+          });
+
+          broadcastPointsUpdate({
+            userId: staff.userId,
+            action: "task_completed",
+            points: taskPoints,
+          });
+          anyBroadcast = true;
+        } else {
+          // Already awarded: check if assignee changed or points/title edited
+          const sameUser =
+            (existingLog.userId &&
+              staff.userId &&
+              String(existingLog.userId) === String(staff.userId)) ||
+            (existingLog.userEmail &&
+              staff.userEmail &&
+              existingLog.userEmail.toLowerCase() ===
+                staff.userEmail.toLowerCase());
+
+          if (!sameUser) {
+            // Reassigned while completed: revert old member's points, award new member
+            await pointsLogCollection.updateOne(
+              { _id: existingLog._id },
+              {
+                $set: {
+                  status: "reverted",
+                  revertedAt: now,
+                  revertReason: `Task reassigned to ${staff.userName}`,
+                },
+              },
+            );
+
+            await createAndSendNotification({
+              type: "points_deducted",
+              title: `-${existingLog.points} Points Reverted`,
+              message: `${existingLog.points} points were reverted because "${existingLog.taskTitle || taskTitle}" on #${orderCode} was reassigned.`,
+              link: "/dashboard/points",
+              recipientId: existingLog.userId,
+            });
+
+            const newLogDoc = {
+              userId: staff.userId,
+              userEmail: staff.userEmail,
+              userName: staff.userName,
+              userRole: staff.userRole,
+              points: taskPoints,
+              type: "task_completed",
+              status: "active",
+              title: `Completed Task: ${taskTitle}`,
+              description: `Project: ${serviceTitle} (#${orderCode})`,
+              orderId: orderMongoId,
+              orderUid: orderCode,
+              taskId,
+              taskTitle,
+              monthKey,
+              createdAt: now,
+            };
+            await pointsLogCollection.insertOne(newLogDoc);
+
+            await createAndSendNotification({
+              type: "points_earned",
+              title: `+${taskPoints} Points Earned!`,
+              message: `You earned +${taskPoints} points for completed task "${taskTitle}" on #${orderCode}.`,
+              link: "/dashboard/points",
+              recipientId: staff.userId,
+            });
+
+            broadcastPointsUpdate({
+              userId: staff.userId,
+              action: "task_reassigned",
+              points: taskPoints,
+            });
+            anyBroadcast = true;
+          } else if (
+            Number(existingLog.points) !== taskPoints ||
+            existingLog.taskTitle !== taskTitle
+          ) {
+            // Same user, admin updated points or task title -> update active log in place
+            await pointsLogCollection.updateOne(
+              { _id: existingLog._id },
+              {
+                $set: {
+                  points: taskPoints,
+                  title: `Completed Task: ${taskTitle}`,
+                  taskTitle,
+                  updatedAt: now,
+                },
+              },
+            );
+
+            broadcastPointsUpdate({
+              userId: staff.userId,
+              action: "task_points_updated",
+              points: taskPoints,
+            });
+            anyBroadcast = true;
+          }
+        }
+      } else if (existingLog) {
+        // Task was unchecked, points set to 0, or reassigned to admin/unassigned -> revert
+        const revertReason =
+          task.isCompleted !== true
+            ? "Task marked incomplete"
+            : taskPoints <= 0
+              ? "Task points updated to 0"
+              : "Task reassigned";
+
+        await pointsLogCollection.updateOne(
+          { _id: existingLog._id },
+          {
+            $set: {
+              status: "reverted",
+              revertedAt: now,
+              revertReason,
+            },
+          },
+        );
+
+        await createAndSendNotification({
+          type: "points_deducted",
+          title: `-${existingLog.points} Points Reverted`,
+          message: `${existingLog.points} points were reverted for "${existingLog.taskTitle || taskTitle}" on #${orderCode} (${revertReason.toLowerCase()}).`,
+          link: "/dashboard/points",
+          recipientId: existingLog.userId,
+        });
+
+        broadcastPointsUpdate({
+          userId: existingLog.userId,
+          action: "task_reverted",
+          points: -existingLog.points,
+        });
+        anyBroadcast = true;
+      }
+    }
+
+    // Revert points for any completed task that was deleted from the order
+    for (const [loggedTaskId, existingLog] of activeLogsByTaskId.entries()) {
+      if (!currentTaskIds.has(loggedTaskId)) {
+        await pointsLogCollection.updateOne(
+          { _id: existingLog._id },
+          {
+            $set: {
+              status: "reverted",
+              revertedAt: now,
+              revertReason: "Task deleted from project",
+            },
+          },
+        );
+
+        await createAndSendNotification({
+          type: "points_deducted",
+          title: `-${existingLog.points} Points Reverted`,
+          message: `${existingLog.points} points were reverted because "${existingLog.taskTitle || "a task"}" was deleted from #${orderCode}.`,
+          link: "/dashboard/points",
+          recipientId: existingLog.userId,
+        });
+
+        broadcastPointsUpdate({
+          userId: existingLog.userId,
+          action: "task_deleted_reverted",
+          points: -existingLog.points,
+        });
+        anyBroadcast = true;
+      }
+    }
+
+    return { synced: true, updated: anyBroadcast };
+  } catch (error) {
+    console.error("Error syncing order task points:", error);
     return null;
   }
 };
@@ -754,7 +1148,11 @@ export const getLeaderboard = async (req, res) => {
             totalPoints: { $sum: "$points" },
             projectPoints: {
               $sum: {
-                $cond: [{ $eq: ["$type", "project_completed"] }, "$points", 0],
+                $cond: [
+                  { $in: ["$type", ["project_completed", "task_completed"]] },
+                  "$points",
+                  0,
+                ],
               },
             },
             extraWorkPoints: {
@@ -764,7 +1162,11 @@ export const getLeaderboard = async (req, res) => {
             },
             completedProjectsCount: {
               $sum: {
-                $cond: [{ $eq: ["$type", "project_completed"] }, 1, 0],
+                $cond: [
+                  { $in: ["$type", ["project_completed", "task_completed"]] },
+                  1,
+                  0,
+                ],
               },
             },
             extraWorksCount: {
@@ -934,7 +1336,9 @@ export const getMyPointsSummary = async (req, res) => {
                 projectPoints: {
                   $sum: {
                     $cond: [
-                      { $eq: ["$type", "project_completed"] },
+                      {
+                        $in: ["$type", ["project_completed", "task_completed"]],
+                      },
                       "$points",
                       0,
                     ],
@@ -947,7 +1351,13 @@ export const getMyPointsSummary = async (req, res) => {
                 },
                 completedProjects: {
                   $sum: {
-                    $cond: [{ $eq: ["$type", "project_completed"] }, 1, 0],
+                    $cond: [
+                      {
+                        $in: ["$type", ["project_completed", "task_completed"]],
+                      },
+                      1,
+                      0,
+                    ],
                   },
                 },
                 approvedExtraWorks: {
@@ -975,7 +1385,9 @@ export const getMyPointsSummary = async (req, res) => {
                 monthlyProjectPoints: {
                   $sum: {
                     $cond: [
-                      { $eq: ["$type", "project_completed"] },
+                      {
+                        $in: ["$type", ["project_completed", "task_completed"]],
+                      },
                       "$points",
                       0,
                     ],
@@ -988,7 +1400,13 @@ export const getMyPointsSummary = async (req, res) => {
                 },
                 monthlyProjectsCount: {
                   $sum: {
-                    $cond: [{ $eq: ["$type", "project_completed"] }, 1, 0],
+                    $cond: [
+                      {
+                        $in: ["$type", ["project_completed", "task_completed"]],
+                      },
+                      1,
+                      0,
+                    ],
                   },
                 },
                 monthlyExtraCount: {

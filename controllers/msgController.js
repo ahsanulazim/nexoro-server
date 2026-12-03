@@ -20,6 +20,7 @@ export const createMessage = async (req, res) => {
             isStarred: false,
             notes: [],
             source: "website_contact_form",
+            recaptchaScore: req.recaptcha?.score ?? null,
             createdAt: added,
             updatedAt: added,
         };

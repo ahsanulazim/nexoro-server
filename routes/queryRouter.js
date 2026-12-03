@@ -11,11 +11,12 @@ import {
   batchUpdateQueries,
 } from "../controllers/queryController.js";
 import { verifyPermission } from "../middleware/verifyPermission.js";
+import { verifyRecaptcha } from "../middleware/verifyRecaptcha.js";
 
 const queryRouter = Router();
 
 // Public route: website visitors submit contact form
-queryRouter.post("/", createQuery);
+queryRouter.post("/", verifyRecaptcha("contact_form"), createQuery);
 
 // Protected routes: require admin or member with "queries" permission
 queryRouter.get("/", verifyPermission("queries"), getAllQueries);

@@ -55,6 +55,7 @@ const sendOutboundChannelMessage = async ({
   roomId,
   text,
   conversation,
+  dealDetails,
 }) => {
   try {
     const cleanId = String(roomId).replace(/^(fb_|ig_|wa_|room_)/, "");
@@ -83,22 +84,108 @@ const sendOutboundChannelMessage = async ({
         }
         waTarget = String(waTarget).replace(/[^0-9]/g, "");
 
-        await axios.post(
-          `https://graph.facebook.com/v26.0/${phoneNumberId}/messages`,
-          {
-            messaging_product: "whatsapp",
-            recipient_type: "individual",
-            to: waTarget,
-            type: "text",
-            text: { preview_url: true, body: text },
-          },
-          {
-            headers: {
-              Authorization: `Bearer ${accessToken}`,
-              "Content-Type": "application/json",
+        if (!waTarget) {
+          console.warn("WhatsApp outbound: no valid phone number found for recipient");
+          return;
+        }
+
+        const templateName =
+          process.env.WHATSAPP_PAYMENT_TEMPLATE || "order_payment_request";
+        const templateLang =
+          process.env.WHATSAPP_TEMPLATE_LANG || "en";
+        let sentWithTemplate = false;
+
+        // Try sending WhatsApp Template with dynamic payment button
+        if (dealDetails) {
+          try {
+            const formattedAmount = Number(
+              dealDetails.amount || 0
+            ).toLocaleString();
+            const waPayload = {
+              messaging_product: "whatsapp",
+              recipient_type: "individual",
+              to: waTarget,
+              type: "template",
+              template: {
+                name: templateName,
+                language: {
+                  code: templateLang,
+                },
+                components: [
+                  {
+                    type: "body",
+                    parameters: [
+                      {
+                        type: "text",
+                        text: String(dealDetails.customerName || "Customer"),
+                      },
+                      {
+                        type: "text",
+                        text: String(dealDetails.serviceName || "Service"),
+                      },
+                      {
+                        type: "text",
+                        text: String(formattedAmount),
+                      },
+                    ],
+                  },
+                  {
+                    type: "button",
+                    sub_type: "url",
+                    index: "0",
+                    parameters: [
+                      {
+                        type: "text",
+                        text: String(dealDetails.dealId),
+                      },
+                    ],
+                  },
+                ],
+              },
+            };
+
+            await axios.post(
+              `https://graph.facebook.com/v22.0/${phoneNumberId}/messages`,
+              waPayload,
+              {
+                headers: {
+                  Authorization: `Bearer ${accessToken}`,
+                  "Content-Type": "application/json",
+                },
+              }
+            );
+            sentWithTemplate = true;
+            console.log(
+              `[WhatsApp] Sent template '${templateName}' with payment button successfully to ${waTarget}`
+            );
+          } catch (templateErr) {
+            console.warn(
+              `[WhatsApp] Template send failed (status: ${templateErr.response?.status}), falling back to text message:`,
+              templateErr.response?.data?.error?.message || templateErr.message
+            );
+          }
+        }
+
+        // If template was not sent (or pending/failed), send fallback text with preview_url
+        if (!sentWithTemplate) {
+          await axios.post(
+            `https://graph.facebook.com/v22.0/${phoneNumberId}/messages`,
+            {
+              messaging_product: "whatsapp",
+              recipient_type: "individual",
+              to: waTarget,
+              type: "text",
+              text: { preview_url: true, body: text },
             },
-          },
-        );
+            {
+              headers: {
+                Authorization: `Bearer ${accessToken}`,
+                "Content-Type": "application/json",
+              },
+            }
+          );
+          console.log(`[WhatsApp] Sent fallback text message to ${waTarget}`);
+        }
       }
     }
   } catch (err) {
@@ -304,6 +391,13 @@ export const createDealPaymentLink = async (req, res) => {
       roomId: canonicalRoomId,
       text: messageText,
       conversation,
+      dealDetails: {
+        dealId,
+        customerName: resolvedName || "Customer",
+        serviceName: title,
+        amount: finalPayable,
+        paymentUrl,
+      },
     });
 
     return res.status(201).json({
@@ -331,14 +425,19 @@ export const createDealPaymentLink = async (req, res) => {
  */
 export const getDealDetails = async (req, res) => {
   try {
-    const { dealId } = req.params;
-    if (!dealId) {
+    const rawDealId = req.params.dealId;
+    if (!rawDealId) {
       return res
         .status(400)
         .json({ success: false, message: "Deal ID is required" });
     }
+    const cleanDealId = String(rawDealId)
+      .replace(/^(\{\{1\}\}|%7B%7B1%7D%7D)/i, "")
+      .trim();
 
-    const deal = await dealCollection.findOne({ dealId });
+    const deal = await dealCollection.findOne({
+      $or: [{ dealId: cleanDealId }, { dealId: rawDealId }],
+    });
     if (!deal) {
       return res
         .status(404)
@@ -385,8 +484,13 @@ export const getDealDetails = async (req, res) => {
  */
 export const initializeDealEPS = async (req, res) => {
   try {
-    const { dealId } = req.params;
-    const deal = await dealCollection.findOne({ dealId });
+    const rawDealId = req.params.dealId;
+    const dealId = String(rawDealId || "")
+      .replace(/^(\{\{1\}\}|%7B%7B1%7D%7D)/i, "")
+      .trim();
+    const deal = await dealCollection.findOne({
+      $or: [{ dealId }, { dealId: rawDealId }],
+    });
 
     if (!deal) {
       return res
@@ -496,10 +600,15 @@ export const initializeDealEPS = async (req, res) => {
  */
 export const confirmDealEPS = async (req, res) => {
   try {
-    const { dealId } = req.params;
+    const rawDealId = req.params.dealId;
+    const dealId = String(rawDealId || "")
+      .replace(/^(\{\{1\}\}|%7B%7B1%7D%7D)/i, "")
+      .trim();
     const { merchantTransactionId } = req.query;
 
-    const deal = await dealCollection.findOne({ dealId });
+    const deal = await dealCollection.findOne({
+      $or: [{ dealId }, { dealId: rawDealId }],
+    });
     if (!deal) {
       return res
         .status(404)

@@ -1050,3 +1050,198 @@ export const getWhatsAppCallingSettings = async (req, res) => {
     });
   }
 };
+
+/**
+ * 10. Fetch Approved WhatsApp Message Templates from Meta
+ */
+export const getWhatsAppTemplates = async (req, res) => {
+  try {
+    const wabaId = process.env.WHATSAPP_BUSINESS_ACCOUNT_ID || "2055925791772592";
+    const accessToken = process.env.WHATSAPP_ACCESS_TOKEN || process.env.FB_ACCESS_TOKEN;
+
+    if (!accessToken) {
+      return res.status(503).json({
+        success: false,
+        message: "WhatsApp Access Token is not configured in backend",
+      });
+    }
+
+    const metaRes = await axios.get(
+      `https://graph.facebook.com/v22.0/${wabaId}/message_templates`,
+      {
+        params: { limit: 100 },
+        headers: { Authorization: `Bearer ${accessToken}` },
+      }
+    );
+
+    const templates = (metaRes.data?.data || []).map((t) => ({
+      id: t.id,
+      name: t.name,
+      status: t.status,
+      category: t.category,
+      language: t.language,
+      components: t.components || [],
+    }));
+
+    return res.status(200).json({
+      success: true,
+      data: templates,
+      wabaId,
+    });
+  } catch (error) {
+    console.error("Error fetching WhatsApp templates:", error.response?.data || error.message);
+    return res.status(error.response?.status || 500).json({
+      success: false,
+      message: "Failed to fetch WhatsApp templates from Meta",
+      error: error.response?.data?.error?.message || error.message,
+    });
+  }
+};
+
+/**
+ * 11. Send WhatsApp Template Message via Meta Cloud API
+ */
+export const sendWhatsAppTemplate = async (req, res) => {
+  try {
+    const { roomId, recipientId, templateName, languageCode, components, previewText } = req.body;
+
+    let targetRecipient = recipientId;
+    if (!targetRecipient || targetRecipient === "admin" || targetRecipient === "undefined") {
+      targetRecipient = roomId?.startsWith("wa_") ? roomId.replace(/^wa_/, "") : null;
+    }
+
+    if (!targetRecipient || targetRecipient === "undefined") {
+      if (roomId) {
+        const conv = await conversationCollection.findOne({ roomId });
+        if (conv?.customer) {
+          targetRecipient = conv.customer.phone || conv.customer.bsuid || conv.platformId;
+        }
+      }
+    }
+
+    if (!targetRecipient || !templateName) {
+      return res.status(400).json({
+        success: false,
+        message: "Valid recipient and templateName are required",
+      });
+    }
+
+    const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+    const accessToken = process.env.WHATSAPP_ACCESS_TOKEN || process.env.FB_ACCESS_TOKEN;
+
+    if (!phoneNumberId || !accessToken) {
+      return res.status(503).json({
+        success: false,
+        message: "WHATSAPP_PHONE_NUMBER_ID or access token is not configured",
+      });
+    }
+
+    const isPhoneNumber = /^\+?[0-9]+$/.test(String(targetRecipient).trim());
+    const cleanTo = isPhoneNumber
+      ? String(targetRecipient).replace(/[^0-9]/g, "")
+      : String(targetRecipient).trim();
+
+    const templateObj = {
+      name: templateName,
+      language: {
+        code: languageCode || "en_US",
+      },
+    };
+
+    if (Array.isArray(components) && components.length > 0) {
+      templateObj.components = components;
+    }
+
+    const waPayload = {
+      messaging_product: "whatsapp",
+      recipient_type: "individual",
+      type: "template",
+      template: templateObj,
+    };
+
+    if (isPhoneNumber) {
+      waPayload.to = cleanTo;
+    } else {
+      waPayload.recipient = cleanTo;
+    }
+
+    let waRes;
+    try {
+      waRes = await axios.post(
+        `https://graph.facebook.com/v22.0/${phoneNumberId}/messages`,
+        waPayload,
+        {
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            "Content-Type": "application/json",
+          },
+        }
+      );
+    } catch (apiErr) {
+      const errData = apiErr.response?.data?.error;
+      const errCode = errData?.code;
+      console.error("WhatsApp Template Send Error:", errData || apiErr.message);
+
+      let customMessage = errData?.message || "Failed to send WhatsApp template via Meta Cloud API";
+      if (errCode === 131058) {
+        customMessage =
+          "Meta Policy (#131058): The 'hello_world' sample template can only be sent from Meta's Public Test Numbers. For your live phone number, please create a custom template in Meta WhatsApp Business Manager.";
+      }
+
+      return res.status(400).json({
+        success: false,
+        message: customMessage,
+        error: errData,
+      });
+    }
+
+    const finalRoomId = roomId || `wa_${cleanTo}`;
+    const formattedText = previewText || `[Template: ${templateName}]`;
+
+    const messageData = {
+      roomId: finalRoomId,
+      platform: "whatsapp",
+      senderId: req.user?.uid || req.user?._id || "admin",
+      senderRole: "admin",
+      receiverId: cleanTo,
+      text: formattedText,
+      isTemplate: true,
+      templateName,
+      templateLanguage: languageCode || "en_US",
+      attachments: [],
+      isRead: false,
+      deliveryStatus: "sent",
+      metaMessageId: waRes.data?.messages?.[0]?.id,
+      createdAt: new Date(),
+    };
+
+    await msgCollection.insertOne(messageData);
+
+    await conversationCollection.updateOne(
+      { roomId: finalRoomId },
+      {
+        $set: {
+          lastMessage: formattedText,
+          updatedAt: new Date(),
+          platform: "whatsapp",
+        },
+      },
+      { upsert: true }
+    );
+
+    io.to(finalRoomId).emit("receiveMessage", messageData);
+    io.to("admin_global_room").emit("receiveMessage", messageData);
+
+    return res.status(200).json({
+      success: true,
+      message: "Template message sent successfully",
+      data: messageData,
+    });
+  } catch (error) {
+    console.error("Error sending WhatsApp template:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Internal server error while sending template",
+    });
+  }
+};

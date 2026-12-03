@@ -453,24 +453,37 @@ export const getMemberProfileStats = async (req, res) => {
       userDoc?.name || userDoc?.displayName || userDoc?.userName || teamDoc?.memberName || "";
 
     // 2. Build match conditions for assigned orders
+    const memberNameLower = (memberName || "").toLowerCase().trim();
     const orMatch = [];
     if (userIdStr) {
       orMatch.push({ assignedTo: userIdStr });
+      orMatch.push({ "assignedMembers.memberId": userIdStr });
       if (ObjectId.isValid(userIdStr)) {
         orMatch.push({ assignedTo: new ObjectId(userIdStr) });
+        orMatch.push({ "assignedMembers.memberId": new ObjectId(userIdStr) });
       }
     }
     if (teamIdStr && teamIdStr !== userIdStr) {
       orMatch.push({ assignedTo: teamIdStr });
+      orMatch.push({ "assignedMembers.memberId": teamIdStr });
       if (ObjectId.isValid(teamIdStr)) {
         orMatch.push({ assignedTo: new ObjectId(teamIdStr) });
+        orMatch.push({ "assignedMembers.memberId": new ObjectId(teamIdStr) });
       }
     }
     if (targetEmail) {
-      orMatch.push({ assignedMemberEmail: { $regex: new RegExp(`^${targetEmail}$`, "i") } });
+      const escapedEmail = targetEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const emailRegex = new RegExp(`^${escapedEmail}$`, "i");
+      orMatch.push({ assignedMemberEmail: { $regex: emailRegex } });
+      orMatch.push({ assignedTo: { $regex: emailRegex } });
+      orMatch.push({ "assignedMembers.memberEmail": { $regex: emailRegex } });
     }
-    if (memberName) {
-      orMatch.push({ assignedTo: memberName });
+    if (memberNameLower) {
+      const escapedName = memberNameLower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const nameRegex = new RegExp(`^${escapedName}$`, "i");
+      orMatch.push({ assignedTo: { $regex: nameRegex } });
+      orMatch.push({ assignedMember: { $regex: nameRegex } });
+      orMatch.push({ "assignedMembers.memberName": { $regex: nameRegex } });
     }
 
     const assignedOrders = await orderCollection
@@ -505,16 +518,24 @@ export const getMemberProfileStats = async (req, res) => {
     let totalGrossRevenue = 0; // 1. Total Project Value (Price/Budget)
     let totalCollectedRevenue = 0; // 2. Actual Collected Amount (Paid)
     let totalCosts = 0; // Total Costs spent on projects
+    let payableEarnings = 0; // Member earnings from completed projects (payable now)
+    let pendingEarnings = 0; // Member earnings from ongoing/pending projects
     let totalRewardPoints = 0;
     let totalTasks = 0;
     let completedTasks = 0;
 
     const formattedProjects = assignedOrders.map((order) => {
       const statusLower = (order.status || "pending").toLowerCase();
-      const isCompleted = statusLower === "completed";
       const isCancelled = statusLower === "cancelled";
-      const isActive = ["processing", "active", "in progress"].includes(statusLower);
-      const isPending = statusLower === "pending";
+      const allOrderTasks = Array.isArray(order.tasks) ? order.tasks : [];
+      const allTasksCompleted =
+        allOrderTasks.length > 0 &&
+        allOrderTasks.every((t) => t.isCompleted === true || t.completed === true);
+      const isCompleted = !isCancelled && (statusLower === "completed" || allTasksCompleted);
+      const isActive =
+        !isCancelled &&
+        !isCompleted &&
+        ["processing", "active", "in progress"].includes(statusLower);
 
       if (isCompleted) completedProjects++;
       else if (isActive) activeProjects++;
@@ -526,17 +547,116 @@ export const getMemberProfileStats = async (req, res) => {
       const cost = Number(order.totalCost) || 0;
       const profit = amount - cost;
 
+      // Calculate this member's earning for this order (consistent with dashboardController)
+      const orderPriceForEarning =
+        Number(order.price) ||
+        Number(order.servicePrice) ||
+        Number(order.amount) ||
+        0;
+
+      let memberEarning = 0;
+      let memberRateType = null;
+      let memberRateValue = 0;
+
+      if (Array.isArray(order.assignedMembers) && order.assignedMembers.length > 0) {
+        const match = order.assignedMembers.find((m) => {
+          const mId = m.memberId ? String(m.memberId).trim() : "";
+          const mEmail = (m.memberEmail || "").toLowerCase().trim();
+          const mName = (m.memberName || "").toLowerCase().trim();
+
+          return (
+            (mId && (mId === userIdStr || (teamIdStr && mId === teamIdStr))) ||
+            (targetEmail && mEmail && mEmail === targetEmail) ||
+            (memberNameLower && mName && mName === memberNameLower)
+          );
+        });
+
+        if (match) {
+          memberRateType = match.rateType || "percentage";
+          memberRateValue = Math.max(0, Number(match.rateValue) || 0);
+          if (
+            match.amount !== undefined &&
+            match.amount !== null &&
+            !isNaN(Number(match.amount)) &&
+            Number(match.amount) > 0
+          ) {
+            memberEarning = Number(match.amount);
+          } else if (match.rateType === "percentage") {
+            memberEarning = Math.round(
+              orderPriceForEarning * (memberRateValue / 100),
+            );
+          } else {
+            memberEarning = memberRateValue;
+          }
+        }
+      } else {
+        // Legacy assignment fallback
+        if (
+          order.assignedCost !== undefined &&
+          order.assignedCost !== null &&
+          !isNaN(Number(order.assignedCost)) &&
+          Number(order.assignedCost) > 0
+        ) {
+          memberEarning = Number(order.assignedCost);
+        } else if (order.rateType === "percentage") {
+          memberRateType = "percentage";
+          memberRateValue = Math.max(0, Number(order.rateValue) || 0);
+          memberEarning = Math.round(
+            orderPriceForEarning * (memberRateValue / 100),
+          );
+        } else if (order.rateType === "flat") {
+          memberRateType = "flat";
+          memberRateValue = Math.max(0, Number(order.rateValue) || 0);
+          memberEarning = memberRateValue;
+        }
+      }
+
+      const isPayable = !isCancelled && isCompleted;
+
       if (!isCancelled) {
         totalGrossRevenue += price;
+        if (isPayable) {
+          payableEarnings += memberEarning;
+        } else {
+          pendingEarnings += memberEarning;
+        }
       }
       totalCollectedRevenue += amount;
       totalCosts += cost;
-      totalRewardPoints += Number(order.rewardPoints) || 0;
 
-      const tasksList = Array.isArray(order.tasks) ? order.tasks : [];
+      const hasPerMemberTasks = allOrderTasks.some(
+        (t) => t.assignedTo || t.assignedToEmail || t.assignedToName,
+      );
+      const tasksList = hasPerMemberTasks
+        ? allOrderTasks.filter((t) => {
+            const tId = t.assignedTo ? String(t.assignedTo).trim() : "";
+            const tEmail = (t.assignedToEmail || "").toLowerCase().trim();
+            const tName = (t.assignedToName || "").toLowerCase().trim();
+            if (!tId && !tEmail && !tName) return true;
+            return (
+              (tId && (tId === userIdStr || (teamIdStr && tId === teamIdStr))) ||
+              (tEmail && targetEmail && tEmail === targetEmail) ||
+              (tName && memberNameLower && tName === memberNameLower)
+            );
+          })
+        : allOrderTasks;
       totalTasks += tasksList.length;
       const doneCount = tasksList.filter((t) => t.isCompleted || t.completed).length;
       completedTasks += doneCount;
+
+      const projectEarnedTaskPoints = isCancelled
+        ? 0
+        : tasksList.reduce((acc, t) => {
+            if (t.isCompleted || t.completed) {
+              const pts =
+                t.points !== undefined && t.points !== null && !isNaN(Number(t.points))
+                  ? Math.max(0, Number(t.points))
+                  : 5;
+              return acc + pts;
+            }
+            return acc;
+          }, 0);
+      totalRewardPoints += projectEarnedTaskPoints;
 
       // Resolved client name
       const clientName =
@@ -554,21 +674,28 @@ export const getMemberProfileStats = async (req, res) => {
         amount,
         cost,
         profit,
-        status: order.status || "Pending",
+        memberEarning: isCancelled ? 0 : memberEarning,
+        memberRateType,
+        memberRateValue,
+        isPayable,
+        isCompleted,
+        status: isCompleted ? "Completed" : order.status || "Pending",
         payment: order.payment || "Pending",
         deadline: order.deadline || null,
         createdAt: order.createdAt || null,
         updatedAt: order.updatedAt || null,
         tasksCount: tasksList.length,
         completedTasksCount: doneCount,
+        earnedPoints: projectEarnedTaskPoints,
       };
     });
 
-    // 4. Lifetime Points from PointsLogs if available
+    // 4. Lifetime Points from PointsLogs if available (active logs only)
     let pointsLogTotal = 0;
     try {
       const logs = await pointsLogCollection
         .find({
+          status: "active",
           $or: [
             { userId: userIdStr },
             ...(targetEmail
@@ -584,6 +711,7 @@ export const getMemberProfileStats = async (req, res) => {
 
     const netProfit = totalCollectedRevenue - totalCosts;
     const grossProfit = totalGrossRevenue - totalCosts;
+    const totalMemberEarnings = payableEarnings + pendingEarnings;
     const completionRate =
       totalProjects > 0 ? Math.round((completedProjects / totalProjects) * 100) : 0;
 
@@ -617,6 +745,11 @@ export const getMemberProfileStats = async (req, res) => {
         totalCosts, // Total Costs spent on projects
         netProfit, // 3. Collected - Cost
         grossProfit, // Gross Value - Cost
+
+        // Member Payable Earnings:
+        payableEarnings,
+        pendingEarnings,
+        totalMemberEarnings,
 
         totalRewardPoints: pointsLogTotal || totalRewardPoints,
         totalTasks,

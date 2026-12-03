@@ -4,7 +4,11 @@ import admin from "../admin/firebase.config.js";
 import { createAndSendNotification } from "../utils/notificationHelper.js";
 import { broadcastDashboardStats } from "../utils/dashboardHelper.js";
 import { convertToBDT } from "../utils/currencyHelper.js";
-import { syncOrderCompletionPoints } from "./pointsController.js";
+import {
+  calculateOrderTotalPoints,
+  parseTaskPoints,
+  syncOrderTaskPoints,
+} from "./pointsController.js";
 
 const orderCollection = client.db("nexoro").collection("Orders");
 const orderCounterCollection = client.db("nexoro").collection("Counters");
@@ -68,22 +72,6 @@ export const createProject = async (req, res) => {
       });
     }
 
-    const formattedTasks = Array.isArray(tasks)
-      ? tasks
-          .filter((t) => t?.task && String(t.task).trim() !== "")
-          .map((t) => ({
-            task: String(t.task).trim(),
-            isCompleted: Boolean(t.isCompleted),
-          }))
-      : [];
-
-    if (formattedTasks.length === 0) {
-      return res.status(400).json({
-        success: false,
-        message: "Please add at least one task for this project",
-      });
-    }
-
     let price = 0;
     let serviceTitle = serviceName || slug || "Custom Project";
     let resolvedPlanName = planName || "Custom Plan";
@@ -128,16 +116,12 @@ export const createProject = async (req, res) => {
         ? Math.max(0, Number(rewardPoints))
         : 5;
 
-    const allCompleted =
-      formattedTasks.length > 0 &&
-      formattedTasks.every((t) => t.isCompleted === true);
-    const initialStatus = allCompleted ? "Completed" : "Processing";
-
     const createdBy = caller?.name || caller?.displayName || "Admin";
     const createdById = caller?._id || null;
 
     // Resolve assigned member(s) details
     const formattedAssignedMembers = [];
+    const nestedMemberTasks = [];
     if (Array.isArray(assignedMembers) && assignedMembers.length > 0) {
       for (const m of assignedMembers) {
         const memberIdStr = String(m.memberId || m._id || "").trim();
@@ -170,7 +154,7 @@ export const createProject = async (req, res) => {
             ? Math.round(price * (mRateValue / 100))
             : mRateValue;
 
-        formattedAssignedMembers.push({
+        const memberEntry = {
           memberId: memberIdStr,
           memberName: memberName || "Member",
           memberEmail: memberEmail || "",
@@ -179,7 +163,21 @@ export const createProject = async (req, res) => {
           rateValue: mRateValue,
           amount: mAmount,
           assignedAt: new Date(),
-        });
+        };
+        formattedAssignedMembers.push(memberEntry);
+
+        if (Array.isArray(m.tasks)) {
+          for (const mt of m.tasks) {
+            if (mt?.task && String(mt.task).trim() !== "") {
+              nestedMemberTasks.push({
+                ...mt,
+                assignedTo: memberEntry.memberId,
+                assignedToName: memberEntry.memberName,
+                assignedToEmail: memberEntry.memberEmail,
+              });
+            }
+          }
+        }
       }
     } else if (assignedTo) {
       const memberIdStr = String(assignedTo).trim();
@@ -222,6 +220,58 @@ export const createProject = async (req, res) => {
       });
     }
 
+    // Format tasks with per-member assignment metadata
+    const membersById = new Map(
+      formattedAssignedMembers.map((m) => [String(m.memberId), m]),
+    );
+    const singleMember =
+      formattedAssignedMembers.length === 1 ? formattedAssignedMembers[0] : null;
+    const rawTasksSource =
+      Array.isArray(tasks) && tasks.length > 0 ? tasks : nestedMemberTasks;
+
+    const formattedTasks = Array.isArray(rawTasksSource)
+      ? rawTasksSource
+          .filter((t) => t?.task && String(t.task).trim() !== "")
+          .map((t, idx) => {
+            const rawAssigneeId = t.assignedTo ? String(t.assignedTo).trim() : "";
+            const matched =
+              (rawAssigneeId && membersById.get(rawAssigneeId)) ||
+              (!rawAssigneeId && singleMember) ||
+              null;
+            return {
+              id: t.id
+                ? String(t.id)
+                : `task_${Date.now()}_${idx}_${Math.random().toString(36).substring(2, 7)}`,
+              task: String(t.task).trim(),
+              points: parseTaskPoints(t.points, 5),
+              isCompleted: Boolean(t.isCompleted),
+              assignedTo: matched?.memberId || rawAssigneeId || null,
+              assignedToName:
+                matched?.memberName ||
+                (t.assignedToName ? String(t.assignedToName).trim() : null),
+              assignedToEmail:
+                matched?.memberEmail ||
+                (t.assignedToEmail
+                  ? String(t.assignedToEmail).toLowerCase().trim()
+                  : null),
+            };
+          })
+      : [];
+
+    if (formattedTasks.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Please add at least one task for this project",
+      });
+    }
+
+    const totalTaskPoints = calculateOrderTotalPoints(formattedTasks);
+
+    const allCompleted =
+      formattedTasks.length > 0 &&
+      formattedTasks.every((t) => t.isCompleted === true);
+    const initialStatus = allCompleted ? "Completed" : "Processing";
+
     const primaryAssigneeId = formattedAssignedMembers[0]?.memberId || String(assignedTo || "").trim();
     const primaryAssigneeEmail = formattedAssignedMembers[0]?.memberEmail || null;
     const primaryAssigneeName = formattedAssignedMembers.map((m) => m.memberName).join(", ");
@@ -248,7 +298,7 @@ export const createProject = async (req, res) => {
       assignedMember: primaryAssigneeName,
       ...(primaryAssigneeEmail ? { assignedMemberEmail: primaryAssigneeEmail } : {}),
       assignedMembers: formattedAssignedMembers,
-      rewardPoints: parsedRewardPoints,
+      rewardPoints: totalTaskPoints,
       tasks: formattedTasks,
       costs: [],
       totalCost: 0,
@@ -284,12 +334,12 @@ export const createProject = async (req, res) => {
       });
     }
 
-    // If all tasks were already marked completed on creation, sync completion points
-    if (initialStatus === "Completed") {
-      await syncOrderCompletionPoints({
+    // Sync per-task points if any tasks were already marked completed on creation
+    if (formattedTasks.some((t) => t.isCompleted === true)) {
+      await syncOrderTaskPoints({
         order: createdDoc,
-        newStatus: "Completed",
-        previousStatus: "Processing",
+        tasks: formattedTasks,
+        isCancelled: false,
       });
     }
 
@@ -300,7 +350,7 @@ export const createProject = async (req, res) => {
 
     return res.status(201).json({
       success: true,
-      message: `Project #${projectId} created and assigned${assignedMemberName ? ` to ${assignedMemberName}` : ""} successfully`,
+      message: `Project #${projectId} created and assigned${primaryAssigneeName ? ` to ${primaryAssigneeName}` : ""} successfully`,
       project: createdDoc,
     });
   } catch (error) {
@@ -688,8 +738,57 @@ export const getAllProjects = async (req, res) => {
           },
           payment: 1,
           paymentMethod: 1,
-          rewardPoints: { $ifNull: ["$rewardPoints", 5] },
-          tasks: 1,
+          rewardPoints: {
+            $cond: {
+              if: {
+                $and: [
+                  { $isArray: "$tasks" },
+                  { $gt: [{ $size: "$tasks" }, 0] },
+                ],
+              },
+              then: {
+                $reduce: {
+                  input: "$tasks",
+                  initialValue: 0,
+                  in: {
+                    $add: [
+                      "$$value",
+                      {
+                        $convert: {
+                          input: { $ifNull: ["$$this.points", 5] },
+                          to: "double",
+                          onError: 5,
+                          onNull: 5,
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+              else: { $ifNull: ["$rewardPoints", 5] },
+            },
+          },
+          tasks: {
+            $map: {
+              input: { $ifNull: ["$tasks", []] },
+              as: "t",
+              in: {
+                $mergeObjects: [
+                  "$$t",
+                  {
+                    points: {
+                      $convert: {
+                        input: { $ifNull: ["$$t.points", 5] },
+                        to: "double",
+                        onError: 5,
+                        onNull: 5,
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          },
           assignedMembers: { $ifNull: ["$assignedMembers", []] },
           costs: { $ifNull: ["$costs", []] },
           totalCost: { $ifNull: ["$totalCost", 0] },

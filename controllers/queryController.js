@@ -40,6 +40,7 @@ export const createQuery = async (req, res) => {
     read: false,
     notes: [],
     source: "website_contact_form",
+    recaptchaScore: req.recaptcha?.score ?? null,
     createdAt: now,
     updatedAt: now,
   };
