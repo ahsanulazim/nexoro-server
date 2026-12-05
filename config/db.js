@@ -39,6 +39,45 @@ async function ensureInboxIndexes(db) {
   }
 }
 
+async function ensureBlogIndexes(db) {
+  try {
+    const blogCollection = db.collection("Blogs");
+    const categoryCollection = db.collection("Categories");
+
+    await Promise.all([
+      blogCollection.createIndex({ slug: 1 }, { unique: true }),
+      blogCollection.createIndex({ visibility: 1, added: -1 }),
+      blogCollection.createIndex({ categoryId: 1 }),
+      categoryCollection.createIndex({ slug: 1 }, { unique: true }),
+      categoryCollection.createIndex({ category: 1 }, { unique: true }),
+    ]);
+
+    // Migrate any legacy blog documents that had `visible` written by older updateBlog
+    const legacyBlogs = await blogCollection
+      .find({ visible: { $exists: true } }, { projection: { _id: 1, visible: 1 } })
+      .toArray();
+
+    if (legacyBlogs.length > 0) {
+      await Promise.all(
+        legacyBlogs.map((doc) =>
+          blogCollection.updateOne(
+            { _id: doc._id },
+            {
+              $set: { visibility: Boolean(doc.visible) },
+              $unset: { visible: "" },
+            },
+          ),
+        ),
+      );
+      console.log(
+        `Migrated legacy visibility field on ${legacyBlogs.length} blog document(s).`,
+      );
+    }
+  } catch (idxErr) {
+    console.warn("Blog index initialization warning:", idxErr.message);
+  }
+}
+
 async function run() {
   try {
     await client.connect();
@@ -48,6 +87,7 @@ async function run() {
       "Pinged your deployment. You successfully connected to MongoDB!",
     );
     await ensureInboxIndexes(client.db("nexoro"));
+    await ensureBlogIndexes(client.db("nexoro"));
   } finally {
     // Ensures that the client will close when you finish/error
   }

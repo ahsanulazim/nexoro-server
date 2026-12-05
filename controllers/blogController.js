@@ -2,58 +2,73 @@ import { ObjectId } from "mongodb";
 import client from "../config/db.js";
 import cloudinary from "../config/cloudinary.js";
 import { imageOptimizer } from "../utils/imageOptimizer.js";
+import {
+  escapeRegex,
+  isRichTextEmpty,
+  normalizeSlug,
+  sanitizeBlogHtml,
+} from "../utils/blogHelpers.js";
 
 const blogCollection = client.db("nexoro").collection("Blogs");
-await blogCollection.createIndex({ slug: 1 }, { unique: true });
+const categoryCollection = client.db("nexoro").collection("Categories");
 
-// Create a new blog post
-export const createBlog = async (req, res) => {
-  const { title, content, author, category, description, visibility } =
-    req.body;
-  const slug = title
-    .toString()
-    .toLowerCase()
-    .trim()
-    .replace(/[\s\W-]+/g, "-");
-  const visible = visibility === "true";
-  const categoryId = new ObjectId(category);
-  const { filename, path } = req.file;
-  const added = new Date();
+const safeDestroyCloudinary = async (publicId) => {
+  if (!publicId) return;
   try {
-    await blogCollection.insertOne({
-      title,
-      slug,
-      content,
-      author,
-      categoryId,
-      description,
-      visibility: visible,
-      image: path,
-      public_id: filename,
-      added,
-    });
-    res.status(200).json({ success: true });
-  } catch (error) {
-    if (error.code === 11000) {
-      return res
-        .status(400)
-        .send({ success: false, message: "Blog post already exists" });
-    }
-    res
-      .status(500)
-      .send({ success: false, message: "Failed to create blog post" });
+    await cloudinary.uploader.destroy(publicId);
+  } catch (err) {
+    console.error("Cloudinary cleanup error:", err.message || err);
   }
 };
 
-export const getAllBlogs = async (req, res) => {
-  const page = Math.max(parseInt(req.query.page) || 1, 1);
-  const limit = Math.min(parseInt(req.query.limit) || 10, 20);
-  const skip = (page - 1) * limit;
+const parseVisibility = (value) => {
+  if (typeof value === "boolean") return value;
+  return String(value).toLowerCase() === "true";
+};
 
-  const totalBlogs = await blogCollection.countDocuments();
+// Shared paginated blog list query (used by both public and dashboard routes)
+const queryPaginatedBlogs = async ({
+  page = 1,
+  limit = 8,
+  visibilityFilter = null, // null = all, true = visible only, false = hidden only
+  category = "",
+  search = "",
+}) => {
+  const safePage = Math.max(parseInt(page, 10) || 1, 1);
+  const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 8, 1), 24);
+  const skip = (safePage - 1) * safeLimit;
+
+  const matchStage = {};
+
+  if (visibilityFilter === true) {
+    matchStage.visibility = true;
+  } else if (visibilityFilter === false) {
+    matchStage.visibility = { $ne: true };
+  }
+
+  if (category && ObjectId.isValid(category)) {
+    matchStage.categoryId = new ObjectId(category);
+  }
+
+  const trimmedSearch = typeof search === "string" ? search.trim() : "";
+  if (trimmedSearch) {
+    const regex = new RegExp(escapeRegex(trimmedSearch), "i");
+    matchStage.$or = [
+      { title: regex },
+      { description: regex },
+      { author: regex },
+      { slug: regex },
+    ];
+  }
+
+  const totalBlogs = await blogCollection.countDocuments(matchStage);
 
   const blogs = await blogCollection
     .aggregate([
+      { $match: matchStage },
+      { $sort: { added: -1 } },
+      { $skip: skip },
+      { $limit: safeLimit },
       {
         $lookup: {
           from: "Categories",
@@ -63,78 +78,283 @@ export const getAllBlogs = async (req, res) => {
         },
       },
       {
-        $unwind: "$category",
+        $unwind: {
+          path: "$category",
+          preserveNullAndEmptyArrays: true,
+        },
       },
-      { $sort: { added: -1 } },
-      { $skip: skip },
-      { $limit: limit },
+      {
+        $project: {
+          content: 0,
+        },
+      },
     ])
     .toArray();
 
   const optimizedBlogs = blogs.map((blog) => ({
     ...blog,
+    visibility:
+      typeof blog.visibility === "boolean"
+        ? blog.visibility
+        : Boolean(blog.visible),
+    category: blog.category || { category: "Uncategorized", slug: "uncategorized" },
     image: imageOptimizer(blog.image, 1920, 1080),
   }));
 
-  res.send({
+  const totalPages = Math.ceil(totalBlogs / safeLimit);
+
+  return {
     blogs: optimizedBlogs,
     totalBlogs,
-    totalPages: Math.ceil(totalBlogs / limit),
-    currentPage: page,
-    hasNext: page * limit < totalBlogs,
-    hasPrev: page > 1,
-    start: skip + 1,
-    end: Math.min(skip + limit, totalBlogs),
-  });
+    totalPages,
+    currentPage: safePage,
+    hasNext: safePage * safeLimit < totalBlogs,
+    hasPrev: safePage > 1,
+    start: totalBlogs === 0 ? 0 : skip + 1,
+    end: Math.min(skip + safeLimit, totalBlogs),
+  };
 };
 
-export const getBlog = async (req, res) => {
-  const slug = req.params.slug;
-  try {
-    const blog = await blogCollection
-      .aggregate([
-        {
-          $match: { slug },
-        },
-        {
-          $lookup: {
-            from: "Categories",
-            localField: "categoryId",
-            foreignField: "_id",
-            as: "category",
-          },
-        },
-        {
-          $unwind: "$category",
-        },
-        {
-          $replaceRoot: {
-            newRoot: {
-              $mergeObjects: ["$$ROOT", { category: "$category.category" }],
-            },
-          },
-        },
-      ])
-      .toArray();
+// Create a new blog post (Protected: blogs permission)
+export const createBlog = async (req, res) => {
+  const uploadedPublicId = req.file?.filename;
 
-    if (blog) {
-      return res.status(200).json(blog[0]);
-    } else {
+  try {
+    const {
+      title,
+      slug: customSlug,
+      content,
+      category,
+      description,
+      visibility,
+    } = req.body;
+
+    if (!title?.trim()) {
+      await safeDestroyCloudinary(uploadedPublicId);
+      return res
+        .status(400)
+        .json({ success: false, message: "Blog title is required." });
+    }
+
+    if (!description?.trim()) {
+      await safeDestroyCloudinary(uploadedPublicId);
+      return res
+        .status(400)
+        .json({ success: false, message: "Short description is required." });
+    }
+
+    if (isRichTextEmpty(content)) {
+      await safeDestroyCloudinary(uploadedPublicId);
+      return res
+        .status(400)
+        .json({ success: false, message: "Blog content cannot be empty." });
+    }
+
+    if (!category || !ObjectId.isValid(category)) {
+      await safeDestroyCloudinary(uploadedPublicId);
+      return res
+        .status(400)
+        .json({ success: false, message: "Valid category is required." });
+    }
+
+    if (!req.file) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Blog thumbnail image is required." });
+    }
+
+    const categoryId = new ObjectId(category);
+    const categoryDoc = await categoryCollection.findOne({ _id: categoryId });
+    if (!categoryDoc) {
+      await safeDestroyCloudinary(uploadedPublicId);
+      return res
+        .status(400)
+        .json({ success: false, message: "Selected category does not exist." });
+    }
+
+    const slug =
+      normalizeSlug(customSlug?.trim() || title) || `blog-${Date.now()}`;
+    const visible = parseVisibility(visibility);
+    const sanitizedContent = sanitizeBlogHtml(content);
+
+    // Lock author to authenticated user's profile name
+    const author =
+      req.mongoUser?.name?.trim() ||
+      req.user?.name?.trim() ||
+      req.body.author?.trim() ||
+      "Nexoro Team";
+
+    const added = new Date();
+
+    const insertResult = await blogCollection.insertOne({
+      title: title.trim(),
+      slug,
+      content: sanitizedContent,
+      author,
+      categoryId,
+      description: description.trim(),
+      visibility: visible,
+      image: req.file.path,
+      public_id: req.file.filename,
+      added,
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: "Blog posted successfully",
+      blogId: insertResult.insertedId,
+      slug,
+    });
+  } catch (error) {
+    await safeDestroyCloudinary(uploadedPublicId);
+    if (error.code === 11000) {
+      return res.status(400).json({
+        success: false,
+        message: "A blog post with this slug already exists.",
+      });
+    }
+    console.error("Create Blog error:", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to create blog post." });
+  }
+};
+
+// Public: Get published blogs only
+export const getAllBlogs = async (req, res) => {
+  try {
+    const result = await queryPaginatedBlogs({
+      page: req.query.page,
+      limit: req.query.limit || 8,
+      visibilityFilter: true,
+      category: req.query.category,
+      search: req.query.search,
+    });
+    return res.status(200).json(result);
+  } catch (error) {
+    console.error("Get All Blogs error:", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to fetch blogs." });
+  }
+};
+
+// Dashboard (Protected): Get all blogs with search, category & visibility filters
+export const getDashboardBlogs = async (req, res) => {
+  try {
+    const visibilityParam = String(req.query.visibility || "all").toLowerCase();
+    let visibilityFilter = null;
+    if (visibilityParam === "visible" || visibilityParam === "true") {
+      visibilityFilter = true;
+    } else if (visibilityParam === "hidden" || visibilityParam === "false") {
+      visibilityFilter = false;
+    }
+
+    const result = await queryPaginatedBlogs({
+      page: req.query.page,
+      limit: req.query.limit || 8,
+      visibilityFilter,
+      category: req.query.category,
+      search: req.query.search,
+    });
+    return res.status(200).json(result);
+  } catch (error) {
+    console.error("Get Dashboard Blogs error:", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to fetch dashboard blogs." });
+  }
+};
+
+// Shared single-blog lookup
+const findSingleBlogBySlug = async (slug, requireVisible) => {
+  const match = requireVisible ? { slug, visibility: true } : { slug };
+  const result = await blogCollection
+    .aggregate([
+      { $match: match },
+      {
+        $lookup: {
+          from: "Categories",
+          localField: "categoryId",
+          foreignField: "_id",
+          as: "categoryDoc",
+        },
+      },
+      {
+        $unwind: {
+          path: "$categoryDoc",
+          preserveNullAndEmptyArrays: true,
+        },
+      },
+      {
+        $addFields: {
+          category: { $ifNull: ["$categoryDoc.category", "Uncategorized"] },
+        },
+      },
+      {
+        $project: {
+          categoryDoc: 0,
+        },
+      },
+    ])
+    .toArray();
+
+  if (!result.length) return null;
+
+  const doc = result[0];
+  return {
+    ...doc,
+    visibility:
+      typeof doc.visibility === "boolean" ? doc.visibility : Boolean(doc.visible),
+  };
+};
+
+// Public: Get a single visible blog by slug
+export const getBlog = async (req, res) => {
+  try {
+    const slug = req.params.slug;
+    const blog = await findSingleBlogBySlug(slug, true);
+    if (!blog) {
       return res
         .status(404)
         .json({ success: false, message: "Blog not found" });
     }
+    return res.status(200).json(blog);
   } catch (error) {
+    console.error("Get Blog error:", error);
     return res
       .status(500)
       .json({ success: false, message: "Internal server error" });
   }
 };
 
+// Dashboard (Protected): Get any blog by slug (visible or hidden) for editing
+export const getDashboardBlog = async (req, res) => {
+  try {
+    const slug = req.params.slug;
+    const blog = await findSingleBlogBySlug(slug, false);
+    if (!blog) {
+      return res
+        .status(404)
+        .json({ success: false, message: "Blog not found" });
+    }
+    return res.status(200).json(blog);
+  } catch (error) {
+    console.error("Get Dashboard Blog error:", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Internal server error" });
+  }
+};
+
+// Public: Get latest 6 visible blogs
 export const getLatestBlogs = async (req, res) => {
   try {
     const latestBlogs = await blogCollection
       .aggregate([
+        { $match: { visibility: true } },
+        { $sort: { added: -1 } },
+        { $limit: 6 },
         {
           $lookup: {
             from: "Categories",
@@ -143,85 +363,265 @@ export const getLatestBlogs = async (req, res) => {
             as: "category",
           },
         },
-        { $unwind: "$category" },
-        { $sort: { added: -1 } },
-        { $limit: 6 },
+        {
+          $unwind: {
+            path: "$category",
+            preserveNullAndEmptyArrays: true,
+          },
+        },
+        {
+          $project: {
+            content: 0,
+          },
+        },
       ])
       .toArray();
-    res.status(200).json(latestBlogs);
+
+    const formatted = latestBlogs.map((blog) => ({
+      ...blog,
+      category: blog.category || { category: "Uncategorized", slug: "uncategorized" },
+    }));
+
+    return res.status(200).json(formatted);
   } catch (error) {
-    res
+    console.error("Get Latest Blogs error:", error);
+    return res
       .status(500)
       .json({ success: false, message: "Failed to fetch latest blogs" });
   }
 };
 
+// Dashboard (Protected): Delete blog and its server-tracked Cloudinary image
 export const deleteABlog = async (req, res) => {
-  const id = req.params.id;
+  const { id } = req.params;
 
   try {
-    const result = await blogCollection.deleteOne({ _id: new ObjectId(id) });
-    if (result.deletedCount > 0) {
-      return res.send({
-        success: true,
-        message: "Blog deleted successfully",
-      });
-    } else {
-      return res.send({
-        success: false,
-        message: "Blog not found in MongoDB",
-      });
+    if (!ObjectId.isValid(id)) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid blog ID" });
     }
+
+    const blogId = new ObjectId(id);
+    const existingBlog = await blogCollection.findOne({ _id: blogId });
+
+    if (!existingBlog) {
+      return res
+        .status(404)
+        .json({ success: false, message: "Blog not found" });
+    }
+
+    await blogCollection.deleteOne({ _id: blogId });
+
+    if (existingBlog.public_id) {
+      await safeDestroyCloudinary(existingBlog.public_id);
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Blog deleted successfully",
+    });
   } catch (error) {
+    console.error("Delete Blog error:", error);
     return res
       .status(500)
-      .send({ success: false, message: "Failed to delete Blog" });
+      .json({ success: false, message: "Failed to delete blog" });
   }
 };
 
+// Dashboard (Protected): Update blog post
 export const updateBlog = async (req, res) => {
-  const id = req.params.id;
-  const { title, slug, content, author, category, description, visibility } =
-    req.body;
-  const visible = visibility === "true";
-  const categoryId = new ObjectId(category);
+  const { id } = req.params;
+  const newUploadedPublicId = req.file?.filename;
+
   try {
-    const existingBlog = await blogCollection.findOne({
-      _id: new ObjectId(id),
-    });
-    if (!existingBlog) {
-      return res.status(404).json({ message: "Blog not found" });
+    if (!ObjectId.isValid(id)) {
+      await safeDestroyCloudinary(newUploadedPublicId);
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid blog ID" });
     }
 
+    const { title, slug, content, category, description, visibility } = req.body;
+
+    if (!title?.trim()) {
+      await safeDestroyCloudinary(newUploadedPublicId);
+      return res
+        .status(400)
+        .json({ success: false, message: "Blog title is required." });
+    }
+
+    if (!description?.trim()) {
+      await safeDestroyCloudinary(newUploadedPublicId);
+      return res
+        .status(400)
+        .json({ success: false, message: "Short description is required." });
+    }
+
+    if (isRichTextEmpty(content)) {
+      await safeDestroyCloudinary(newUploadedPublicId);
+      return res
+        .status(400)
+        .json({ success: false, message: "Blog content cannot be empty." });
+    }
+
+    if (!category || !ObjectId.isValid(category)) {
+      await safeDestroyCloudinary(newUploadedPublicId);
+      return res
+        .status(400)
+        .json({ success: false, message: "Valid category is required." });
+    }
+
+    const blogId = new ObjectId(id);
+    const existingBlog = await blogCollection.findOne({ _id: blogId });
+    if (!existingBlog) {
+      await safeDestroyCloudinary(newUploadedPublicId);
+      return res
+        .status(404)
+        .json({ success: false, message: "Blog not found" });
+    }
+
+    const categoryId = new ObjectId(category);
+    const categoryDoc = await categoryCollection.findOne({ _id: categoryId });
+    if (!categoryDoc) {
+      await safeDestroyCloudinary(newUploadedPublicId);
+      return res
+        .status(400)
+        .json({ success: false, message: "Selected category does not exist." });
+    }
+
+    const normalizedSlug = normalizeSlug(slug?.trim() || title);
+    if (!normalizedSlug) {
+      await safeDestroyCloudinary(newUploadedPublicId);
+      return res
+        .status(400)
+        .json({ success: false, message: "A valid URL slug is required." });
+    }
+
+    const visible = parseVisibility(visibility);
+    const sanitizedContent = sanitizeBlogHtml(content);
+
     const updatedBlog = {
-      title,
-      slug,
-      content,
-      author,
-      description,
+      title: title.trim(),
+      slug: normalizedSlug,
+      content: sanitizedContent,
+      author: existingBlog.author,
+      description: description.trim(),
       categoryId,
-      visible,
+      visibility: visible,
       updatedOn: new Date(),
     };
 
     if (req.file) {
-      if (existingBlog.public_id) {
-        cloudinary.uploader.destroy(existingBlog.public_id);
-      }
       updatedBlog.image = req.file.path;
       updatedBlog.public_id = req.file.filename;
     } else {
       updatedBlog.image = existingBlog.image;
     }
+
     await blogCollection.updateOne(
-      { _id: new ObjectId(id) },
-      { $set: updatedBlog },
+      { _id: blogId },
+      {
+        $set: updatedBlog,
+        $unset: { visible: "" },
+      },
     );
-    res
-      .status(200)
-      .json({ success: true, message: "Blog Updated Successfully" });
+
+    // Destroy previous Cloudinary thumbnail only after DB update succeeds
+    if (req.file && existingBlog.public_id) {
+      await safeDestroyCloudinary(existingBlog.public_id);
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Blog updated successfully",
+      slug: normalizedSlug,
+      image: updatedBlog.image,
+      visibility: visible,
+    });
   } catch (error) {
+    await safeDestroyCloudinary(newUploadedPublicId);
+    if (error.code === 11000) {
+      return res.status(400).json({
+        success: false,
+        message: "A blog with this slug already exists.",
+      });
+    }
     console.error("Update Blog error:", error);
-    res.status(500).json({ success: false, message: "Failed to Update Blog" });
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to update blog" });
+  }
+};
+
+// Dashboard (Protected): Quick-toggle blog visibility
+export const toggleBlogVisibility = async (req, res) => {
+  const { id } = req.params;
+
+  try {
+    if (!ObjectId.isValid(id)) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid blog ID" });
+    }
+
+    if (typeof req.body?.visibility !== "boolean") {
+      return res
+        .status(400)
+        .json({ success: false, message: "Visibility must be a boolean." });
+    }
+
+    const result = await blogCollection.updateOne(
+      { _id: new ObjectId(id) },
+      {
+        $set: {
+          visibility: req.body.visibility,
+          updatedOn: new Date(),
+        },
+        $unset: { visible: "" },
+      },
+    );
+
+    if (result.matchedCount === 0) {
+      return res
+        .status(404)
+        .json({ success: false, message: "Blog not found" });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: req.body.visibility
+        ? "Blog is now visible"
+        : "Blog is now hidden",
+      visibility: req.body.visibility,
+    });
+  } catch (error) {
+    console.error("Toggle Blog Visibility error:", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to update visibility" });
+  }
+};
+
+// Dashboard (Protected): Upload inline image for Quill editor to Cloudinary
+export const uploadBlogInlineImage = async (req, res) => {
+  try {
+    if (!req.file) {
+      return res
+        .status(400)
+        .json({ success: false, message: "No image file provided." });
+    }
+
+    return res.status(200).json({
+      success: true,
+      url: imageOptimizer(req.file.path),
+      rawUrl: req.file.path,
+      public_id: req.file.filename,
+    });
+  } catch (error) {
+    console.error("Upload Inline Blog Image error:", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to upload inline image." });
   }
 };
