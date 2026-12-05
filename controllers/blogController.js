@@ -73,7 +73,7 @@ export const getAllBlogs = async (req, res) => {
 
   const optimizedBlogs = blogs.map((blog) => ({
     ...blog,
-    image: imageOptimizer(blog.image, 800, 800),
+    image: imageOptimizer(blog.image, 1920, 1080),
   }));
 
   res.send({
