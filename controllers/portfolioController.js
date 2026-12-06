@@ -6,6 +6,133 @@ import { imageOptimizer } from "../utils/imageOptimizer.js";
 const portfolioCollection = client.db("nexoro").collection("Portfolios");
 await portfolioCollection.createIndex({ slug: 1 }, { unique: true });
 
+const escapeRegex = (str = "") =>
+  String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const normalizePortfolioSlug = (text = "") =>
+  String(text)
+    .toLowerCase()
+    .trim()
+    .replace(/[\s\W-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+
+const queryPaginatedPortfolios = async ({
+  page = 1,
+  limit = 12,
+  category = "",
+  search = "",
+  exclude = "",
+  visibilityFilter = null, // null = all (dashboard), true = visible only (public)
+}) => {
+  const safePage = Math.max(parseInt(page, 10) || 1, 1);
+  const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 10, 1), 24);
+  const skip = (safePage - 1) * safeLimit;
+
+  const matchStage = {};
+
+  if (visibilityFilter === true) {
+    matchStage.visibility = true;
+  } else if (visibilityFilter === false) {
+    matchStage.visibility = { $ne: true };
+  }
+
+  const trimmedCategory = typeof category === "string" ? category.trim() : "";
+  if (trimmedCategory) {
+    if (!ObjectId.isValid(trimmedCategory)) {
+      return {
+        portfolios: [],
+        totalPortfolios: 0,
+        totalPages: 0,
+        currentPage: safePage,
+        hasNext: false,
+        hasPrev: false,
+        start: 0,
+        end: 0,
+      };
+    }
+    matchStage.serviceId = new ObjectId(trimmedCategory);
+  }
+
+  const trimmedExclude = typeof exclude === "string" ? exclude.trim() : "";
+  if (trimmedExclude) {
+    matchStage.slug = { $ne: trimmedExclude };
+  }
+
+  const trimmedSearch = typeof search === "string" ? search.trim() : "";
+  if (trimmedSearch) {
+    const regex = new RegExp(escapeRegex(trimmedSearch), "i");
+    matchStage.$or = [
+      { title: regex },
+      { description: regex },
+      { author: regex },
+      { slug: regex },
+    ];
+  }
+
+  const totalPortfolios = await portfolioCollection.countDocuments(matchStage);
+
+  const portfolios = await portfolioCollection
+    .aggregate([
+      { $match: matchStage },
+      { $sort: { added: -1 } },
+      { $skip: skip },
+      { $limit: safeLimit },
+      {
+        $lookup: {
+          from: "Services",
+          localField: "serviceId",
+          foreignField: "_id",
+          as: "service",
+        },
+      },
+      {
+        $lookup: {
+          from: "SubServices",
+          localField: "subServiceId",
+          foreignField: "_id",
+          as: "subService",
+        },
+      },
+      {
+        $unwind: {
+          path: "$service",
+          preserveNullAndEmptyArrays: true,
+        },
+      },
+      {
+        $unwind: {
+          path: "$subService",
+          preserveNullAndEmptyArrays: true,
+        },
+      },
+      {
+        $project: {
+          content: 0,
+        },
+      },
+    ])
+    .toArray();
+
+  const optimizedPortfolios = portfolios.map((portfolio) => ({
+    ...portfolio,
+    service: portfolio.service || { title: "Uncategorized", slug: "" },
+    image: imageOptimizer(portfolio.image, 800, 450),
+  }));
+
+  const totalPages = Math.ceil(totalPortfolios / safeLimit);
+
+  return {
+    portfolios: optimizedPortfolios,
+    totalPortfolios,
+    totalPages,
+    currentPage: safePage,
+    hasNext: safePage * safeLimit < totalPortfolios,
+    hasPrev: safePage > 1,
+    start: totalPortfolios === 0 ? 0 : skip + 1,
+    end: Math.min(skip + safeLimit, totalPortfolios),
+  };
+};
+
 export const createPortfolio = async (req, res) => {
   const {
     title,
@@ -18,11 +145,7 @@ export const createPortfolio = async (req, res) => {
     description,
   } = req.body;
 
-  const slug = title
-    .toString()
-    .toLowerCase()
-    .trim()
-    .replace(/[\s\W-]+/g, "-");
+  const slug = normalizePortfolioSlug(title);
 
   const visible = visibility === "true";
   const homepage = carousel === "true";
@@ -37,6 +160,10 @@ export const createPortfolio = async (req, res) => {
   let subServiceId;
   if (subService && ObjectId.isValid(subService)) {
     subServiceId = new ObjectId(subService);
+  }
+
+  if (!req.file) {
+    return res.status(400).json({ success: false, message: "Cover image is required" });
   }
 
   const { filename, path } = req.file;
@@ -77,18 +204,96 @@ export const createPortfolio = async (req, res) => {
   }
 };
 
+// Public paginated portfolios (visible only)
 export const getAllPortfolios = async (req, res) => {
-  const page = Math.max(parseInt(req.query.page) || 1, 1);
-  const limit = Math.min(parseInt(req.query.limit) || 10, 20);
-  const skip = (page - 1) * limit;
-  const categoryId = req.query.category;
-  const filter = categoryId ? { serviceId: new ObjectId(categoryId) } : {};
+  try {
+    const result = await queryPaginatedPortfolios({
+      page: req.query.page,
+      limit: req.query.limit || 12,
+      category: req.query.category,
+      search: req.query.search,
+      exclude: req.query.exclude,
+      visibilityFilter: true,
+    });
+    res.status(200).json(result);
+  } catch (error) {
+    console.error("Error fetching portfolios:", error);
+    res
+      .status(500)
+      .json({ success: false, message: "Failed to fetch portfolios" });
+  }
+};
 
-  const totalPortfolios = await portfolioCollection.countDocuments();
+// Protected dashboard paginated portfolios (all visibility states)
+export const getDashboardPortfolios = async (req, res) => {
+  try {
+    const result = await queryPaginatedPortfolios({
+      page: req.query.page,
+      limit: req.query.limit || 10,
+      category: req.query.category,
+      search: req.query.search,
+      visibilityFilter: null,
+    });
+    res.status(200).json(result);
+  } catch (error) {
+    console.error("Error fetching dashboard portfolios:", error);
+    res
+      .status(500)
+      .json({ success: false, message: "Failed to fetch portfolios" });
+  }
+};
 
-  const portfolios = await portfolioCollection
+export const getPortfolioServices = async (req, res) => {
+  try {
+    const [allServices, totalPortfolios] = await Promise.all([
+      portfolioCollection
+        .aggregate([
+          { $match: { visibility: true } },
+          {
+            $lookup: {
+              from: "Services",
+              localField: "serviceId",
+              foreignField: "_id",
+              as: "service",
+            },
+          },
+          { $unwind: "$service" },
+          {
+            $group: {
+              _id: "$service._id",
+              serviceTitle: { $first: "$service.title" },
+              serviceSlug: { $first: "$service.slug" },
+              count: { $sum: 1 },
+            },
+          },
+          { $sort: { serviceTitle: 1 } },
+          {
+            $project: {
+              _id: 1,
+              serviceTitle: 1,
+              serviceSlug: 1,
+              count: 1,
+            },
+          },
+        ])
+        .toArray(),
+      portfolioCollection.countDocuments({ visibility: true }),
+    ]);
+
+    res.status(200).json({ allServices, totalPortfolios });
+  } catch (error) {
+    res
+      .status(500)
+      .json({ success: false, message: "Failed to fetch services" });
+  }
+};
+
+const fetchPortfolioBySlug = async (slug, { onlyVisible = true } = {}) => {
+  const match = onlyVisible ? { slug, visibility: true } : { slug };
+
+  const portfolio = await portfolioCollection
     .aggregate([
-      { $match: filter },
+      { $match: match },
       {
         $lookup: {
           from: "Services",
@@ -106,7 +311,10 @@ export const getAllPortfolios = async (req, res) => {
         },
       },
       {
-        $unwind: "$service",
+        $unwind: {
+          path: "$service",
+          preserveNullAndEmptyArrays: true,
+        },
       },
       {
         $unwind: {
@@ -114,121 +322,57 @@ export const getAllPortfolios = async (req, res) => {
           preserveNullAndEmptyArrays: true,
         },
       },
-      { $sort: { added: -1 } },
-      { $skip: skip },
-      { $limit: limit },
+      {
+        $replaceRoot: {
+          newRoot: {
+            $mergeObjects: [
+              "$$ROOT",
+              {
+                service: { $ifNull: ["$service.title", "Uncategorized"] },
+                serviceSlug: "$service.slug",
+                subService: "$subService.subService",
+              },
+            ],
+          },
+        },
+      },
     ])
     .toArray();
 
-  const optimizedPortfolios = portfolios.map((portfolio) => ({
-    ...portfolio,
-    image: imageOptimizer(portfolio.image, 700, 467),
-  }));
-
-  res.send({
-    portfolios: optimizedPortfolios,
-    totalPortfolios,
-    totalPages: Math.ceil(totalPortfolios / limit),
-    currentPage: page,
-    hasNext: page * limit < totalPortfolios,
-    hasPrev: page > 1,
-    start: skip + 1,
-    end: Math.min(skip + limit, totalPortfolios),
-  });
+  return portfolio && portfolio.length > 0 ? portfolio[0] : null;
 };
 
-export const getPortfolioServices = async (req, res) => {
-  try {
-    const allServices = await portfolioCollection
-      .aggregate([
-        {
-          $lookup: {
-            from: "Services",
-            localField: "serviceId",
-            foreignField: "_id",
-            as: "service",
-          },
-        },
-        { $unwind: "$service" },
-        {
-          $group: {
-            _id: "$service._id",
-            serviceTitle: { $first: "$service.title" },
-          },
-        },
-        {
-          $project: {
-            _id: 1,
-            serviceTitle: 1,
-          },
-        },
-      ])
-      .toArray();
-
-    res.status(200).json({ allServices });
-  } catch (error) {
-    res
-      .status(500)
-      .json({ success: false, message: "Failed to fetch services" });
-  }
-};
-
+// Public single portfolio (visible only)
 export const getPortfolio = async (req, res) => {
   const slug = req.params.slug;
   try {
-    const portfolio = await portfolioCollection
-      .aggregate([
-        {
-          $match: { slug },
-        },
-        {
-          $lookup: {
-            from: "Services",
-            localField: "serviceId",
-            foreignField: "_id",
-            as: "service",
-          },
-        },
-        {
-          $lookup: {
-            from: "SubServices",
-            localField: "subServiceId",
-            foreignField: "_id",
-            as: "subService",
-          },
-        },
-        {
-          $unwind: "$service",
-        },
-        {
-          $unwind: {
-            path: "$subService",
-            preserveNullAndEmptyArrays: true,
-          },
-        },
-        {
-          $replaceRoot: {
-            newRoot: {
-              $mergeObjects: [
-                "$$ROOT",
-                {
-                  service: "$service.title",
-                  subService: "$subService.subService",
-                },
-              ],
-            },
-          },
-        },
-      ])
-      .toArray();
+    const portfolio = await fetchPortfolioBySlug(slug, { onlyVisible: true });
 
-    if (portfolio && portfolio.length > 0) {
-      return res.status(200).json(portfolio[0]);
-    } else {
-      return res
-        .status(404)
-        .json({ success: false, message: "Portfolio not found" });
+    if (portfolio) {
+      return res.status(200).json(portfolio);
     }
+    return res
+      .status(404)
+      .json({ success: false, message: "Portfolio not found" });
+  } catch (error) {
+    return res
+      .status(500)
+      .json({ success: false, message: "Internal server error" });
+  }
+};
+
+// Protected dashboard single portfolio (any visibility)
+export const getDashboardPortfolio = async (req, res) => {
+  const slug = req.params.slug;
+  try {
+    const portfolio = await fetchPortfolioBySlug(slug, { onlyVisible: false });
+
+    if (portfolio) {
+      return res.status(200).json(portfolio);
+    }
+    return res
+      .status(404)
+      .json({ success: false, message: "Portfolio not found" });
   } catch (error) {
     return res
       .status(500)
@@ -238,6 +382,12 @@ export const getPortfolio = async (req, res) => {
 
 export const deleteAPortfolio = async (req, res) => {
   const id = req.params.id;
+
+  if (!ObjectId.isValid(id)) {
+    return res
+      .status(400)
+      .send({ success: false, message: "Invalid portfolio ID" });
+  }
 
   try {
     const result = await portfolioCollection.deleteOne({
@@ -249,7 +399,7 @@ export const deleteAPortfolio = async (req, res) => {
         message: "Portfolio deleted successfully",
       });
     } else {
-      return res.send({
+      return res.status(404).send({
         success: false,
         message: "Portfolio not found in MongoDB",
       });
@@ -264,21 +414,24 @@ export const deleteAPortfolio = async (req, res) => {
 export const updatePortfolio = async (req, res) => {
   const id = req.params.id;
 
+  if (!ObjectId.isValid(id)) {
+    return res
+      .status(400)
+      .json({ success: false, message: "Invalid portfolio ID" });
+  }
+
   const {
     title,
     content,
     author,
     carousel,
+    service,
     subService,
     description,
     visibility,
   } = req.body;
 
-  const slug = title
-    .toString()
-    .toLowerCase()
-    .trim()
-    .replace(/[\s\W-]+/g, "-");
+  const slug = normalizePortfolioSlug(title);
 
   const visible = visibility === "true";
   const homepage = carousel === "true";
@@ -309,9 +462,16 @@ export const updatePortfolio = async (req, res) => {
       updatedOn: new Date(),
     };
 
-    // Only add subServiceId if provided
+    if (service && ObjectId.isValid(service)) {
+      updatedPortfolio.serviceId = new ObjectId(service);
+    }
+
+    const updateOps = { $set: updatedPortfolio };
+
     if (subServiceId) {
       updatedPortfolio.subServiceId = subServiceId;
+    } else if (subService === "") {
+      updateOps.$unset = { subServiceId: "" };
     }
 
     if (req.file) {
@@ -324,15 +484,17 @@ export const updatePortfolio = async (req, res) => {
       updatedPortfolio.image = existingPortfolio.image;
     }
 
-    await portfolioCollection.updateOne(
-      { _id: new ObjectId(id) },
-      { $set: updatedPortfolio },
-    );
+    await portfolioCollection.updateOne({ _id: new ObjectId(id) }, updateOps);
 
     res
       .status(200)
       .json({ success: true, message: "Portfolio Updated Successfully" });
   } catch (error) {
+    if (error.code === 11000) {
+      return res
+        .status(400)
+        .json({ success: false, message: "A portfolio with this title already exists" });
+    }
     console.error("Update Portfolio error:", error);
     res
       .status(500)
@@ -345,6 +507,7 @@ export const getCarouselPortfolios = async (req, res) => {
     const carouselPortfolios = await portfolioCollection
       .aggregate([
         { $match: { carousel: true, visibility: true } },
+        { $sort: { added: -1 } },
         {
           $lookup: {
             from: "Services",
@@ -353,7 +516,12 @@ export const getCarouselPortfolios = async (req, res) => {
             as: "service",
           },
         },
-        { $unwind: "$service" },
+        {
+          $unwind: {
+            path: "$service",
+            preserveNullAndEmptyArrays: true,
+          },
+        },
         {
           $lookup: {
             from: "SubServices",
@@ -370,8 +538,8 @@ export const getCarouselPortfolios = async (req, res) => {
             title: 1,
             slug: 1,
             image: 1,
-            serviceTitle: "$service.title",
-            subServiceTitle: "$subService.title",
+            serviceTitle: { $ifNull: ["$service.title", "Uncategorized"] },
+            subServiceTitle: "$subService.subService",
             added: 1,
           },
         },

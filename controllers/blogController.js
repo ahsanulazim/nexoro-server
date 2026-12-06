@@ -98,7 +98,7 @@ const queryPaginatedBlogs = async ({
         ? blog.visibility
         : Boolean(blog.visible),
     category: blog.category || { category: "Uncategorized", slug: "uncategorized" },
-    image: imageOptimizer(blog.image, 1920, 1080),
+    image: imageOptimizer(blog.image, 800, 450),
   }));
 
   const totalPages = Math.ceil(totalBlogs / safeLimit);
@@ -289,6 +289,7 @@ const findSingleBlogBySlug = async (slug, requireVisible) => {
       {
         $addFields: {
           category: { $ifNull: ["$categoryDoc.category", "Uncategorized"] },
+          categorySlug: { $ifNull: ["$categoryDoc.slug", null] },
         },
       },
       {
@@ -304,6 +305,7 @@ const findSingleBlogBySlug = async (slug, requireVisible) => {
   const doc = result[0];
   return {
     ...doc,
+    image: requireVisible ? imageOptimizer(doc.image, 1280, 720) : doc.image,
     visibility:
       typeof doc.visibility === "boolean" ? doc.visibility : Boolean(doc.visible),
   };
@@ -347,14 +349,26 @@ export const getDashboardBlog = async (req, res) => {
   }
 };
 
-// Public: Get latest 6 visible blogs
+// Public: Get latest visible blogs (optionally excluding current slug)
 export const getLatestBlogs = async (req, res) => {
   try {
+    const excludeSlug =
+      typeof req.query.exclude === "string" ? req.query.exclude.trim() : "";
+    const parsedLimit = parseInt(req.query.limit, 10);
+    const limit = Number.isFinite(parsedLimit)
+      ? Math.min(Math.max(parsedLimit, 1), 12)
+      : 6;
+
+    const matchStage = { visibility: true };
+    if (excludeSlug) {
+      matchStage.slug = { $ne: excludeSlug };
+    }
+
     const latestBlogs = await blogCollection
       .aggregate([
-        { $match: { visibility: true } },
+        { $match: matchStage },
         { $sort: { added: -1 } },
-        { $limit: 6 },
+        { $limit: limit },
         {
           $lookup: {
             from: "Categories",
@@ -379,6 +393,7 @@ export const getLatestBlogs = async (req, res) => {
 
     const formatted = latestBlogs.map((blog) => ({
       ...blog,
+      image: imageOptimizer(blog.image, 320, 180),
       category: blog.category || { category: "Uncategorized", slug: "uncategorized" },
     }));
 

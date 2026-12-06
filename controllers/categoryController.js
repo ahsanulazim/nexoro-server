@@ -89,6 +89,15 @@ export const getCategories = async (_req, res) => {
         {
           $addFields: {
             blogCount: { $size: "$blogs" },
+            publishedBlogCount: {
+              $size: {
+                $filter: {
+                  input: "$blogs",
+                  as: "b",
+                  cond: { $eq: ["$$b.visibility", true] },
+                },
+              },
+            },
           },
         },
         {

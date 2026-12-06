@@ -4,6 +4,27 @@ import { JSDOM } from "jsdom";
 const { window } = new JSDOM("");
 const DOMPurify = createDOMPurify(window);
 
+const SAFE_URI_REGEX = /^(?:(?:https?|mailto|tel):|\/|#)/i;
+
+// Validate URI protocols on href/src and enforce rel="noopener noreferrer" for target="_blank"
+DOMPurify.addHook("afterSanitizeAttributes", (node) => {
+  if (node.hasAttribute("href")) {
+    const href = (node.getAttribute("href") || "").trim();
+    if (href && !SAFE_URI_REGEX.test(href)) {
+      node.removeAttribute("href");
+    }
+  }
+  if (node.hasAttribute("src")) {
+    const src = (node.getAttribute("src") || "").trim();
+    if (src && !SAFE_URI_REGEX.test(src)) {
+      node.removeAttribute("src");
+    }
+  }
+  if (node.tagName === "A" && node.getAttribute("target") === "_blank") {
+    node.setAttribute("rel", "noopener noreferrer");
+  }
+});
+
 const ALLOWED_TAGS = [
   "p",
   "br",
@@ -30,6 +51,13 @@ const ALLOWED_TAGS = [
   "div",
   "sub",
   "sup",
+  "hr",
+  "table",
+  "thead",
+  "tbody",
+  "tr",
+  "th",
+  "td",
 ];
 
 const ALLOWED_ATTR = [
@@ -42,6 +70,7 @@ const ALLOWED_ATTR = [
   "class",
   "width",
   "height",
+  "data-list",
 ];
 
 /**
@@ -56,7 +85,6 @@ export const sanitizeBlogHtml = (html = "") => {
     ALLOWED_ATTR,
     ALLOW_DATA_ATTR: false,
     FORBID_TAGS: ["script", "style", "iframe", "object", "embed", "form", "input"],
-    ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|tel):|\/)/i,
   });
 };
 
